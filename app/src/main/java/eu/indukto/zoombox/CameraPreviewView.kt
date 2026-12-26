@@ -1,4 +1,4 @@
-﻿@file:Suppress(
+@file:Suppress(
     "unused",
     "UnusedImport",
     "UnusedImports",
@@ -1092,7 +1092,7 @@ fun CameraPreviewView(
                 // used to bail before awaitFirstDown. With the down awaited
                 // first, the early return below is safe: the post-body
                 // awaitAllPointersUp() then drains exactly this gesture.
-                val firstDown = awaitFirstDown(requireUnconsumed = false)
+                val firstDown = awaitFirstDown(requireUnconsumed = true)
                 val downPos = firstDown.position
                 val downTimeMs = android.os.SystemClock.uptimeMillis()
                 var maxMoveSq = 0f
@@ -1141,23 +1141,18 @@ fun CameraPreviewView(
                     }
                     if (!currentZoomEnabled) continue
 
+                    // Ignore touches already consumed by overlay buttons/zoom pills or horizontal filter swipes
+                    if (event.changes.any { it.isConsumed }) break
+
+                    // Pinch-to-zoom ONLY (2+ fingers) — prevents accidental single-finger touch/edge/swipe
+                    // from zooming the camera by itself!
                     val newZoom = if (pointers.size >= 2) {
                         val pinchFactor = event.calculateZoom()
-                        if (pinchFactor == 1.0f) null
+                        if (kotlin.math.abs(pinchFactor - 1.0f) < 0.004f) null
                         else (runningZoom * pinchFactor).coerceIn(
                             ZoomBoxCalculator.MIN_ZOOM_RATIO - 1.5f,
                             ZoomBoxCalculator.MAX_ZOOM_RATIO + 1.5f
                         )
-                    } else if (maxMoveSq > slopSq) {
-                        val dragPx = -event.calculatePan().y
-                        if (dragPx == 0f) null
-                        else {
-                            val fractionalDrag = dragPx / heightPx
-                            (runningZoom * kotlin.math.exp(fractionalDrag / 0.7f)).coerceIn(
-                                ZoomBoxCalculator.MIN_ZOOM_RATIO - 1.5f,
-                                ZoomBoxCalculator.MAX_ZOOM_RATIO + 1.5f
-                            )
-                        }
                     } else null
 
                     if (newZoom != null) {
