@@ -341,6 +341,17 @@ object VisionAdvisorClient {
             }
         }
 
+        // 5. Distant Sky-Silhouette & Outdoor Landmark Hunter (v5.1.0):
+        // Never afraid of distant or off-center subjects (streetlamps/tiang lampu, distant tree crowns,
+        // roof eaves/genteng, towers) standing cleanly against a bright sky!
+        val distantLandmarks = findDistantSilhouetteLandmarks(bitmap, isIndonesian)
+        for (lm in distantLandmarks) {
+            val overlapsExisting = combined.any {
+                !isBoringBackgroundSurface(it.label, it.box) && computeBoxIoU(it.box, lm.box) >= 0.32f
+            }
+            if (!overlapsExisting) combined.add(lm)
+        }
+
         // Drop boring foreground/background surfaces (bed/kasur, empty table, couch, wall, floor)
         // whenever the user did NOT explicitly tap them and a real photogenic hero exists!
         val filtered = if (focusX == null) {
@@ -360,16 +371,191 @@ object VisionAdvisorClient {
             val cxDist = abs(det.box.centerX - 0.5f) + abs(det.box.centerY - 0.5f)
             val area = det.box.width * det.box.height
             val learnedBias = AiLearningMemory.getOfflineSubjectMultiplier(context, det.label, det.box, currentYaw, currentPitch)
-            // Reward crisp hero proportions (6%..28% of frame); penalize giant flat foreground surfaces (>40%)
+            // Reward both standard heroes (5%..28%) AND crisp distant landmarks (1.0%..5.0% against sky)
             val heroAreaScore = when {
                 area in 0.05f..0.28f -> 0.38f
+                area in 0.010f..0.05f && det.confidence >= 0.62f -> 0.34f
                 area in 0.28f..0.42f -> 0.22f
                 else -> 0.06f
             }
             val personBonus = if (det.isPerson) 0.24f else 0f
             val boringPenalty = if (isBoring && tapBonus <= 0f) -1.80f else 0f
-            tapBonus + personBonus + boringPenalty + det.confidence * 0.65f + heroAreaScore - cxDist * 0.16f
-        }.take(3)
+            // Minimal center bias (0.04f) so off-center & distant landmarks compete fairly with centered objects
+            ((tapBonus + personBonus + boringPenalty + det.confidence * 0.65f + heroAreaScore - cxDist * 0.04f) * learnedBias)
+        }.take(4)
+    }
+
+    /**
+     * Distant Sky-Silhouette & Multi-Layer Landmark Hunter (TerasFrame v5.1.0).
+     * Detects distant off-center silhouettes protruding into bright sky (streetlamps/tiang lampu,
+     * tree crowns, roof eaves/genteng, towers) even near frame edges (x in 0.04..0.96).
+     */
+    private fun findDistantSilhouetteLandmarks(bitmap: Bitmap, isIndonesian: Boolean): List<LocalMlDetection> {
+        val w = 72
+        val h = 96
+        val small = runCatching { Bitmap.createScaledBitmap(bitmap, w, h, true) }.getOrNull() ?: return emptyList()
+        val px = IntArray(w * h)
+        small.getPixels(px, 0, w, 0, 0, w, h)
+        if (small !== bitmap) small.recycle()
+
+        val luma = FloatArray(w * h)
+        var skyPixels = 0
+        var topHalfTotal = 0
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val c = px[y * w + x]
+                val l = 0.299f * ((c shr 16) and 0xFF) + 0.587f * ((c shr 8) and 0xFF) + 0.114f * (c and 0xFF)
+                luma[y * w + x] = l
+                if (y < (h * 0.56f).toInt()) {
+                    topHalfTotal++
+                    if (l > 142f) skyPixels++
+                }
+            }
+        }
+        val skyRatio = skyPixels.toFloat() / topHalfTotal.coerceAtLeast(1)
+        if (skyRatio < 0.16f) return emptyList()
+
+        // Mark crisp dark silhouette pixels that sit adjacent to bright sky in the upper 70%
+        val maxY = (h * 0.72f).toInt()
+        val silMask = BooleanArray(w * h)
+        for (y in 3 until maxY) {
+            for (x in 2 until (w - 2)) {
+                val l = luma[y * w + x]
+                if (l > 95f) continue
+                // Check if bright sky exists within 4..8 cells above/left/right
+                val skyAbove = luma[(y - 3).coerceAtLeast(0) * w + x] > 145f ||
+                    luma[(y - 6).coerceAtLeast(0) * w + x] > 150f
+                val skyLeft = luma[y * w + (x - 4).coerceAtLeast(0)] > 145f
+                val skyRight = luma[y * w + (x + 4).coerceAtMost(w - 1)] > 145f
+                if (skyAbove || (skyLeft && skyRight) || ((skyLeft || skyRight) && y < (h * 0.52f).toInt())) {
+                    silMask[y * w + x] = true
+                }
+            }
+        }
+
+        // Connected-component clustering (4-neighbor BFS) for crisp silhouette landmarks
+        val visited = BooleanArray(w * h)
+        val queue = IntArray(w * h)
+        val out = mutableListOf<LocalMlDetection>()
+
+        for (sy in 3 until maxY) {
+            for (sx in 2 until (w - 2)) {
+                val startIdx = sy * w + sx
+                if (!silMask[startIdx] || visited[startIdx]) continue
+                var head = 0
+                var tail = 0
+                queue[tail++] = startIdx
+                visited[startIdx] = true
+                var minX = sx; var maxX = sx; var minY = sy; var maxYBox = sy
+                var count = 0
+                while (head < tail) {
+                    val cur = queue[head++]
+                    val cx = cur % w
+                    val cy = cur / w
+                    count++
+                    if (cx < minX) minX = cx
+                    if (cx > maxX) maxX = cx
+                    if (cy < minY) minY = cy
+                    if (cy > maxYBox) maxYBox = cy
+                    val neighbors = intArrayOf(cur - 1, cur + 1, cur - w, cur + w)
+                    for (nb in neighbors) {
+                        if (nb in 0 until (w * h) && !visited[nb] && silMask[nb]) {
+                            val nx = nb % w
+                            if (abs(nx - cx) <= 1) {
+                                visited[nb] = true
+                                queue[tail++] = nb
+                            }
+                        }
+                    }
+                }
+                if (count < 14) continue
+                val bw = (maxX - minX + 1).toFloat() / w
+                val bh = (maxYBox - minY + 1).toFloat() / h
+                if (bw > 0.52f || bh > 0.58f) continue
+                if (bw < 0.04f && bh < 0.08f) continue
+
+                val padW = max(0.04f, bw * 0.22f)
+                val padH = max(0.04f, bh * 0.18f)
+                val box = AiNormalizedBox(
+                    top = (minY.toFloat() / h - padH).coerceIn(0.04f, 0.78f),
+                    left = (minX.toFloat() / w - padW).coerceIn(0.03f, 0.88f),
+                    bottom = (maxYBox.toFloat() / h + padH).coerceIn(0.14f, 0.88f),
+                    right = (maxX.toFloat() / w + padW).coerceIn(0.12f, 0.97f)
+                ).clamped()
+
+                val isCornerRoof = (minY <= 6) && (minX <= 5 || maxX >= w - 6)
+                val isTallPole = bh >= bw * 1.25f && (minY > 4) && bw <= 0.24f
+                val label = when {
+                    isCornerRoof -> if (isIndonesian) "Layer Atap" else "Roof Frame"
+                    isTallPole -> if (isIndonesian) "Siluet Tiang" else "Lamp / Pole"
+                    else -> if (isIndonesian) "Siluet Pohon" else "Tree Silhouette"
+                }
+                val conf = when {
+                    isTallPole -> 0.76f
+                    isCornerRoof -> 0.72f
+                    else -> 0.68f
+                }
+                out.add(LocalMlDetection(label = label, box = box, confidence = conf, isPerson = false))
+            }
+        }
+        return out.sortedByDescending { it.confidence }.take(2)
+    }
+
+    /**
+     * 3-Layer Depth Composition Analyzer (TerasFrame v5.1.0).
+     * Identifies Foreground (Layer 1: roof eave/genteng/branch frame), Midground (Layer 2: trees/streetlamp/subject),
+     * and Background (Layer 3: sky/clouds) to guide both Online Vision AI and Offline framing.
+     */
+    private fun analyzeDepthLayersCue(bitmap: Bitmap, isIndonesian: Boolean): Pair<Boolean, String> {
+        val w = 64
+        val h = 80
+        val small = runCatching { Bitmap.createScaledBitmap(bitmap, w, h, true) }.getOrNull() ?: return (false to "")
+        val px = IntArray(w * h)
+        small.getPixels(px, 0, w, 0, 0, w, h)
+        if (small !== bitmap) small.recycle()
+
+        var skyTop = 0; var skyTotal = 0
+        var fgLeftDark = 0; var fgRightDark = 0; var fgSideTotal = 0
+        var midSilDark = 0; var midTotal = 0
+
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val c = px[y * w + x]
+                val l = 0.299f * ((c shr 16) and 0xFF) + 0.587f * ((c shr 8) and 0xFF) + 0.114f * (c and 0xFF)
+                if (y < (h * 0.48f).toInt()) {
+                    skyTotal++
+                    if (l > 142f) skyTop++
+                }
+                if (y < (h * 0.56f).toInt()) {
+                    if (x < (w * 0.24f).toInt()) {
+                        fgSideTotal++
+                        if (l < 65f) fgLeftDark++
+                    } else if (x > (w * 0.76f).toInt()) {
+                        if (l < 65f) fgRightDark++
+                    }
+                }
+                if (y in (h * 0.38f).toInt()..(h * 0.72f).toInt()) {
+                    midTotal++
+                    if (l < 85f) midSilDark++
+                }
+            }
+        }
+        val hasSkyLayer3 = (skyTop.toFloat() / skyTotal.coerceAtLeast(1)) >= 0.20f
+        val leftFgRatio = fgLeftDark.toFloat() / fgSideTotal.coerceAtLeast(1)
+        val rightFgRatio = fgRightDark.toFloat() / fgSideTotal.coerceAtLeast(1)
+        val hasFgLayer1 = hasSkyLayer3 && (leftFgRatio >= 0.24f || rightFgRatio >= 0.24f)
+        val hasMidLayer2 = hasSkyLayer3 && (midSilDark.toFloat() / midTotal.coerceAtLeast(1)) >= 0.22f
+
+        if (!(hasFgLayer1 && hasMidLayer2 && hasSkyLayer3)) {
+            return if (hasSkyLayer3 && hasMidLayer2) {
+                (false to "DEPTH_2LAYER: Midground silhouettes (trees/poles/buildings) against bright sky — include distant off-center landmarks!")
+            } else {
+                (false to "")
+            }
+        }
+        val fgSide = if (rightFgRatio >= leftFgRatio) "right" else "left"
+        val cue = "DEPTH_3LAYER: Layer1_Foreground(dark roof/eave/branch frame on $fgSide) + Layer2_Midground(trees/streetlamp silhouettes) + Layer3_Background(sky/clouds). Compose a layered shot balancing all 3 layers AND also return separate distant off-center landmarks (e.g. streetlamp/pole + sky)!"
+        return (true to cue)
     }
 
     /**
@@ -1008,8 +1194,8 @@ object VisionAdvisorClient {
             "Rules: " +
             "1)TAP_LABEL_STRICT & FULL_FRAME_HERO: If USER_TAP is given, name subjects[0] as the EXACT physical object directly under the tap point (e.g., tissue box, mug, flower) — NEVER substitute an adjacent jar/object!  Scan the ENTIRE frame (left third, center, right third, upper/lower)—NEVER lazily default to dead-center! Predict what caught the photographer's eye (gazebo/pendopo, house, roof, doorway, person, pet, vehicle, bench, flower, landmark, café, reflection) OVER empty gaps. NEVER slice a hero at the edge; frame cleanly on RULE_OF_THIRDS (0.33/0.67) or CENTER_DOMINANT (0.50,0.50). Never force Golden Ratio. " +
             "2)TANGIBLE_HERO_ONLY (NO BORING SURFACES OR EMPTY SKY): NEVER pick flat foreground/background surfaces (bed/mattress/sheet, empty table, plain wall, floor, ceiling) as subjects[0] when ANY distinctive physical object (fan, figurine, lamp, flower, mug, art, electronics, pet, person, landmark) exists! NEVER pick plain sky/ordinary clouds when physical objects exist. Place horizon/treeline at y=0.35..0.52. " +
-            "3)DUAL_TRACK_HIDDEN_GEM (PHOTOGRAPHER'S EYE): Return 2 distinct subjects in subjects[] whenever possible: subjects[0] (isHiddenGem=false) = the obvious Main Hero the user expects; subjects[1] (isHiddenGem=true, center >=16% away from subjects[0]) = an OUT-OF-THE-BOX Hidden Gem angle humans usually miss (natural frame-in-frame through leaves/arch, light-and-shadow geometry, 48-75mm micro-detail isolation, reflection, or unexpected foreground-background layering) with a crisp 2-4 word hiddenGemHook! " +
-            "4)PRO_BRAIN: Dual-layer foreground+landmark (1.8-3.2x); natural frame-in-frame. Zoom>=1.25x always (never 1.0x). angleTip: 1 crisp move + clutter removed. Return 2-3 varied angles per subject. " +
+            "3)MULTI_SUBJECT_DISTANT_&_LAYERS (PHOTOGRAPHER'S EYE): Return 3-4 distinct subjects in subjects[] whenever possible! NEVER fear distant or off-center landmarks (streetlamps/tiang lampu, distant trees, towers, roof eaves against bright sky — zoom 2.0-3.8x to frame them cleanly with sky/trees!). Include: subjects[0] = strongest 3-Layer Depth or Main Hero (Layer 1 Foreground e.g. roof/genteng/leaves + Layer 2 Midground e.g. trees/streetlamp + Layer 3 Background e.g. sky/clouds); subjects[1] (isHiddenGem=true, center >=14% away) = distant landmark or out-of-the-box silhouette/layer angle humans miss; subjects[2..3] = additional distant or layered objects. " +
+            "4)PRO_BRAIN_&_ANGLE_NUDGE: Even if the best subject is near center, nudge targetX/targetY slightly off-center (Rule-of-Thirds 0.38/0.62) for a cinematic angle unless strict symmetry is stronger. Zoom>=1.25x always (never 1.0x). angleTip: 1 crisp move naming depth layers/clutter removed. Return 2-3 varied angles per subject. " +
             "Reply ONLY minified JSON in $lang: " +
             """{"lightingNote":"tip","subjects":[{"name":"Name","isHiddenGem":false,"hiddenGemHook":"short hook","sceneCategory":"OBJECT|PORTRAIT|LANDSCAPE|TREE_ARCH|SKY|COMBINED","box":[t,l,b,r],"angleTip":"short move","zoomReason":"why mm","angles":[{"label":"Style 50mm","zoom":2.2,"rule":"CENTER_DOMINANT|RULE_OF_THIRDS|NEGATIVE_SPACE|HORIZON_LOW_SKY|NATURAL_FRAME|SYMMETRY_LEADING|PORTRAIT_EYE_LINE|TRIANGLE_PYRAMID|DIAGONAL_DYNAMIC|SILHOUETTE_BACKLIGHT|FLAT_LAY_OVERHEAD|LOW_ANGLE_HERO","targetX":0.50,"targetY":0.50,"box":[t,l,b,r],"composition":"Rule","tip":"short move"}]}]}""" +
             " Coords 0..1, zoom 1.25..3.8."
@@ -1504,7 +1690,8 @@ object VisionAdvisorClient {
             var mlDetections: List<LocalMlDetection> = emptyList()
             val perspectiveHint = runCatching { AiGeometryCoach.analyze(uprightBitmap, anchorPitch) }.getOrNull()
             val avoidRejectCue = AiLearningMemory.buildAvoidRejectedPromptCue(anchorYaw, anchorPitch)
-            val perspectiveCue = listOf(perspectiveHint?.promptCue.orEmpty(), avoidRejectCue)
+            val (_, depthLayerCue) = runCatching { analyzeDepthLayersCue(uprightBitmap, isIndonesian) }.getOrDefault(false to "")
+            val perspectiveCue = listOf(perspectiveHint?.promptCue.orEmpty(), depthLayerCue, avoidRejectCue)
                 .filter { it.isNotBlank() }
                 .joinToString(" ")
             if (context != null) cachedAppContext = context.applicationContext
@@ -2367,7 +2554,9 @@ object VisionAdvisorClient {
             }
             val groupSpan = max(groupBox.width, groupBox.height)
             val isTrueWideGroup = !isNaturalFrameScene && groupSpan >= 0.48f
+            val (has3Layers, _) = runCatching { analyzeDepthLayersCue(bitmap, isIndonesian) }.getOrDefault(false to "")
             val groupLabel = when {
+                isNaturalFrameScene && has3Layers -> if (isIndonesian) "Layer 3D" else "3-Layer Depth"
                 isNaturalFrameScene -> if (isIndonesian) "Bingkai Alami" else "Natural Frame"
                 isTrueWideGroup -> if (isIndonesian) "Semua (${subjectNames.size} Objek)" else "All (${subjectNames.size} Objects)"
                 else -> subjectNames.firstOrNull().orEmpty().ifBlank { if (isIndonesian) "Subjek Utama" else "Main Subject" }
@@ -2400,8 +2589,8 @@ object VisionAdvisorClient {
                     rule = if (isNaturalFrameScene) CompositionRule.NATURAL_FRAME
                            else if (subjectNames.size >= 3) CompositionRule.TRIANGLE_PYRAMID
                            else CompositionRule.RULE_OF_THIRDS,
-                    targetX = 0.50f,
-                    targetY = 0.46f
+                    targetX = if (isNaturalFrameScene) safeThirdX else 0.50f,
+                    targetY = if (isNaturalFrameScene) 0.43f else 0.46f
                 ),
                 AiAngleOption(
                     label = "Thirds ${altMm}mm",

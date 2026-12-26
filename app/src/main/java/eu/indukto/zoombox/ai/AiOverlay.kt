@@ -1214,8 +1214,10 @@ fun AiViewfinderOverlay(
         userAlignX = (boxUserX - desiredUserX).coerceIn(-0.92f, 0.92f)
         userAlignY = (boxUserY - desiredUserY).coerceIn(-0.92f, 0.92f)
         alignDist = hypot(userAlignX, userAlignY)
-        val primaryHalfW = subBox.width.coerceIn(0.14f, 0.42f) * 0.46f
-        val primaryHalfH = subBox.height.coerceIn(0.16f, 0.46f) * 0.46f
+        // Inner sweet-spot hitbox (inset 25% from every outer edge = inner 50% core):
+        // Never locks prematurely at the outer border, yet comfortably forgiving against micro-shake!
+        val primaryHalfW = subBox.width.coerceIn(0.14f, 0.42f) * 0.25f
+        val primaryHalfH = subBox.height.coerceIn(0.16f, 0.46f) * 0.25f
         primaryCrosshairInsideBox = abs(userAlignX) <= primaryHalfW && abs(userAlignY) <= primaryHalfH
 
         val (rawBoxDx, rawBoxDy) = fromUserUpright(boxUserX, boxUserY)
@@ -1272,17 +1274,22 @@ fun AiViewfinderOverlay(
     // Zoom-aware precision lock tolerance in true 1:1 screen coordinates:
     // Tight enough to never lock while off-target, smooth enough to lock cleanly when dead-on.
     val activeZoomForLock = (result?.suggestedZoom ?: 1.5f).coerceIn(1.15f, 3.2f)
-    val lockTolerance = (0.075f / activeZoomForLock).coerceIn(0.038f, 0.064f)
+    val lockTolerance = (0.056f / activeZoomForLock).coerceIn(0.030f, 0.048f)
     val isInsideTarget = aiState.stage == AiFlowStage.ALIGN_CAMERA &&
         !isPrimaryOffScreen &&
         (alignDist <= lockTolerance || primaryCrosshairInsideBox)
-    // Cyan Box #2 is strictly tap-to-switch (v5.0.3): NEVER auto-lock or hijack when '+' passes over it!
+    // Cyan Box #2 is strictly tap-to-switch: NEVER auto-lock or hijack when '+' passes over it!
     val isInsideSecondary = false
     var hasLockedThisStage by remember(aiState.stage, result) { mutableStateOf(false) }
+    val alignEnteredAtMs = remember(aiState.stage, result) { System.currentTimeMillis() }
     LaunchedEffect(isInsideTarget, hasLockedThisStage, aiState.stage, levelState.hasSensor) {
         if (aiState.stage == AiFlowStage.ALIGN_CAMERA && !hasLockedThisStage) {
             if (isInsideTarget) {
-                delay(380)
+                // Guarantee at least 650ms visible guidance before auto-lock so the user always
+                // sees the Yellow Box and refines their framing angle (no instant frame-1 lock).
+                val elapsed = System.currentTimeMillis() - alignEnteredAtMs
+                val waitMs = maxOf(380L, 650L - elapsed)
+                delay(waitMs)
                 hasLockedThisStage = true
                 onAlignedLock()
             } else if (!levelState.hasSensor) {
@@ -2214,15 +2221,17 @@ fun AiViewfinderOverlay(
                         val secHFrac = secRaw.height.coerceIn(0.13f, 0.33f)
                         val secCxFrac = animSecXState.value.coerceIn(secWFrac * 0.5f + 0.02f, 1f - secWFrac * 0.5f - 0.02f)
                         val secCyFrac = animSecYState.value.coerceIn(secHFrac * 0.5f + 0.10f, 1f - secHFrac * 0.5f - 0.06f)
-                        // Full-frame tap hitbox matching exact Cyan frame borders
+                        // Inset 76% inner tap hitbox for Cyan Box #2 (12% margin from outer edges)
+                        val secTapW = (secWFrac * 0.76f).coerceAtLeast(0.09f)
+                        val secTapH = (secHFrac * 0.76f).coerceAtLeast(0.09f)
                         Box(
                             modifier = Modifier
                                 .offset(
-                                    x = containerW * (secCxFrac - secWFrac * 0.5f),
-                                    y = containerH * (secCyFrac - secHFrac * 0.5f)
+                                    x = containerW * (secCxFrac - secTapW * 0.5f),
+                                    y = containerH * (secCyFrac - secTapH * 0.5f)
                                 )
-                                .width(containerW * secWFrac)
-                                .height(containerH * secHFrac)
+                                .width(containerW * secTapW)
+                                .height(containerH * secTapH)
                                 .clickable(
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null
@@ -2236,15 +2245,17 @@ fun AiViewfinderOverlay(
                     val pHFrac = boxHFrac.coerceIn(0.16f, 0.46f)
                     val pCxFrac = animBoxXState.value.coerceIn(pWFrac * 0.5f + 0.02f, 1f - pWFrac * 0.5f - 0.02f)
                     val pCyFrac = animBoxYState.value.coerceIn(pHFrac * 0.5f + 0.10f, 1f - pHFrac * 0.5f - 0.06f)
-                    // Full-frame tap hitbox matching exact Yellow frame borders (on top of Cyan)
+                    // Inset 76% inner tap hitbox for Yellow Box #1 (on top of Cyan, 12% margin from outer edges)
+                    val pTapW = (pWFrac * 0.76f).coerceAtLeast(0.10f)
+                    val pTapH = (pHFrac * 0.76f).coerceAtLeast(0.10f)
                     Box(
                         modifier = Modifier
                             .offset(
-                                x = containerW * (pCxFrac - pWFrac * 0.5f),
-                                y = containerH * (pCyFrac - pHFrac * 0.5f)
+                                x = containerW * (pCxFrac - pTapW * 0.5f),
+                                y = containerH * (pCyFrac - pTapH * 0.5f)
                             )
-                            .width(containerW * pWFrac)
-                            .height(containerH * pHFrac)
+                            .width(containerW * pTapW)
+                            .height(containerH * pTapH)
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null
