@@ -349,8 +349,8 @@ object OfflineVlmDirectorEngine {
             }
 
             val cleaned = rawReply
-                .replace(Regex("<\|[^|>]+\|>"), "")
-                .replace(Regex("\s+"), " ")
+                .replace(Regex("""<\|[^|>]+\|>"""), "")
+                .replace(Regex("""\s+"""), " ")
                 .trim()
                 .take(150)
 

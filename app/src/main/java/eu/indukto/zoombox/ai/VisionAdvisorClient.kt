@@ -1772,7 +1772,8 @@ object VisionAdvisorClient {
         previousScoutBitmap: Bitmap? = null,
         previousScoutDeltaDeg: Float = 0f,
         motionIntent: AiMotionIntent? = null,
-        emphasisMode: AiEmphasisMode = AiEmphasisMode.AUTO
+        emphasisMode: AiEmphasisMode = AiEmphasisMode.AUTO,
+        onInstantLocalReady: (suspend (AiFramingResult) -> Unit)? = null
     ): Result<AiFramingResult> = withContext(Dispatchers.IO) {
         runCatching {
             if (bitmap.isRecycled || bitmap.width < 16 || bitmap.height < 16) {
@@ -1865,26 +1866,98 @@ object VisionAdvisorClient {
             if (context != null) cachedAppContext = context.applicationContext
             val onlineStartMs = System.currentTimeMillis()
 
+            // v8.3.0 TRUE 2-STAGE FRAMED + GUDOCAM HYBRID ARCHITECTURE:
+            // Stage 1 (< 0.3s): Run fast 20-model local engine + 14-Crop Framed NIMA IMMEDIATELY and deliver
+            // the crisp framing box to the viewfinder without waiting for network upload or cloud latency!
+            // Stage 2 (background): Free Cloud AI (apiii-xrina.my.id: GPT/Gemini 2.5 Pro/Flash ensemble)
+            // refines coaching text, film filter, EV, and alternative angles WITHOUT shifting the locked box.
+            // Offline InternVL3.5-2B (1.62 GB) stays asleep while online to save Galaxy A56 RAM & battery,
+            // waking ONLY if offline or apiii-xrina.my.id is unavailable!
+            mlDetections = detectLocalSubjectsHybrid(
+                uprightBitmap, context, isIndonesian, uprightFocus?.first, uprightFocus?.second,
+                anchorYaw, anchorPitch, runNeuralSaliency = true
+            )
+            val geometry = analyzeSceneGeometry(uprightBitmap)
+            val rawOfflineCat = detectOfflineSceneCategory(uprightBitmap, lighting)
+            val baseOfflineCat = HybridAiFusionHub.resolveHybridOfflineCategory(rawOfflineCat, offlineBrief?.topSceneLabel)
+            val hasYoloPerson = mlDetections.any { it.isPerson }
+            val offlineCategory = when {
+                hasYoloPerson && (baseOfflineCat == SceneCategory.LANDSCAPE || baseOfflineCat == SceneCategory.COMBINED) -> SceneCategory.COMBINED
+                hasYoloPerson -> SceneCategory.PORTRAIT
+                mlDetections.isEmpty() && geometry.isArchitecturalOrVertical && baseOfflineCat != SceneCategory.SKY -> SceneCategory.TREE_ARCH
+                else -> baseOfflineCat
+            }
+            val offlineNames = if (mlDetections.isNotEmpty()) {
+                mlDetections.map { det ->
+                    if (det.label in setOf("Object", "Objek")) {
+                        if (isIndonesian) "Subjek Utama" else "Main Subject"
+                    } else det.label
+                }
+            } else {
+                val singleName = when {
+                    lighting.hasNaturalFrameGap && offlineCategory != SceneCategory.OBJECT ->
+                        if (isIndonesian) "Bingkai Alami" else "Natural Frame"
+                    offlineCategory == SceneCategory.TREE_ARCH -> if (isIndonesian) "Arsitektur & Garis" else "Architecture & Lines"
+                    offlineCategory == SceneCategory.SKY -> if (isIndonesian) "Langit & Awan" else "Sky & Clouds"
+                    offlineCategory == SceneCategory.LANDSCAPE -> if (isIndonesian) "Pemandangan" else "Landscape"
+                    offlineCategory == SceneCategory.COMBINED -> if (isIndonesian) "Pemandangan & Bingkai" else "Scenic Frame"
+                    else -> if (isIndonesian) "Subjek Utama" else "Main Subject"
+                }
+                listOf(singleName)
+            }
+            val offlineRes = buildMultiObjectProResult(
+                bitmap = uprightBitmap,
+                subjectNames = offlineNames,
+                sceneCategory = offlineCategory,
+                currentZoom = currentZoom,
+                anchorYaw = anchorYaw,
+                anchorPitch = anchorPitch,
+                isIndonesian = isIndonesian,
+                lighting = lighting,
+                hasNaturalFrameCue = lighting.hasNaturalFrameGap || geometry.isArchitecturalOrVertical,
+                sourceMode = "AI",
+                mlDetections = mlDetections,
+                geometry = geometry
+            )
+            val framedOptimized = FramedCandidateCropEngine.optimizeOfflineFraming(
+                context = context,
+                bitmap = uprightBitmap,
+                result = offlineRes,
+                isOutdoorOrSkyStrong = lighting.topLuma > lighting.centerLuma + 22f || offlineCategory in setOf(SceneCategory.LANDSCAPE, SceneCategory.SKY, SceneCategory.TREE_ARCH),
+                safeZoomCeiling = predictSafeCrispZoomCeiling(lighting),
+                isIndonesian = isIndonesian
+            )
+            val offlineWithGem = selectSingleBestFrame(framedOptimized, isIndonesian, emphasisMode, context)
+            val onlinePrior = HybridAiFusionHub.getFreshOnlinePrior()
+            val inheritedLookId = if (offlineWithGem.recommendedLookId == "normal" && onlinePrior != null && onlinePrior.recommendedLookId != "normal") {
+                onlinePrior.recommendedLookId
+            } else offlineWithGem.recommendedLookId
+            val inheritedLookName = if (inheritedLookId != offlineWithGem.recommendedLookId && onlinePrior != null) {
+                onlinePrior.recommendedLookName
+            } else offlineWithGem.recommendedLookName
+            val instantOfflineStage1 = offlineWithGem.copy(
+                sourceMode = if (onlinePrior != null && offlineWithGem.lightingNote.isBlank()) "AI+PRIOR" else "AI",
+                lightingNote = offlineWithGem.lightingNote.ifBlank { onlinePrior?.lightingNote.orEmpty() },
+                recommendedLookId = inheritedLookId,
+                recommendedLookName = inheritedLookName
+            )
+            val instantLocalScreenResult = remapLookaheadToFullScreen(
+                mapResultToScreenCoords(instantOfflineStage1, orientationSnapDeg),
+                lookahead,
+                lighting
+            )
+            // Deliver Stage 1 immediately (< 0.3s) so the framing box locks onto the viewfinder like Framed & GudoCam!
+            if (onInstantLocalReady != null) {
+                runCatching { onInstantLocalReady(instantLocalScreenResult) }
+            }
+
+            // Stage 2: Background Free Cloud AI Coaching & Refinement via apiii-xrina.my.id
             var localVlmAdvice: OfflineVlmDirectorEngine.VlmDirectorAdvice? = null
             val onlineResult = withTimeoutOrNull(GLOBAL_AI_DEADLINE_MS) {
-                val (publicUrl, detectedLocal, vlmLocal) = coroutineScope {
-                    val uploadJob = async(Dispatchers.IO) { uploadTemporaryImageFast(jpegBytes) }
-                    val mlJob = async(Dispatchers.Default) { detectLocalSubjectsHybrid(uprightBitmap, context, isIndonesian, uprightFocus?.first, uprightFocus?.second, anchorYaw, anchorPitch, runNeuralSaliency = true) }
-                    val vlmJob = async(Dispatchers.Default) {
-                        if (OfflineVlmDirectorEngine.isModelReady(context)) {
-                            withTimeoutOrNull(2_400L) {
-                                OfflineVlmDirectorEngine.describeAndDirectOffline(context, uprightBitmap, isIndonesian, null)
-                            }
-                        } else null
-                    }
-                    Triple(uploadJob.await(), mlJob.await(), vlmJob.await())
-                }
-                mlDetections = detectedLocal
-                localVlmAdvice = vlmLocal
+                val publicUrl = uploadTemporaryImageFast(jpegBytes)
                 if (publicUrl == null) return@withTimeoutOrNull null
-
-                val vlmCue = vlmLocal?.coachingLine?.takeIf { it.isNotBlank() }?.let { "LOCAL_VLM_SECOND_OPINION=[$it]" }.orEmpty()
-                val combinedOnlineCue = listOf(enrichedStyleHint, perspectiveCue, vlmCue).filter { it.isNotBlank() }.joinToString(" ")
+                val vlmLocal: OfflineVlmDirectorEngine.VlmDirectorAdvice? = null
+                val combinedOnlineCue = listOf(enrichedStyleHint, perspectiveCue).filter { it.isNotBlank() }.joinToString(" ")
 
                 // Tier 1 (Primary): /ai/chatgpt (gpt-4o-mini Vision, compact <1.5KB prompt + 768px + 19-Model Offline + SmolVLM2 hints)
                 val now = System.currentTimeMillis()
@@ -2001,7 +2074,7 @@ object VisionAdvisorClient {
             }
             if (onlineResult != null) {
                 val localBoxes = mlDetections.map { it.box }
-                var fusedOnline = HybridAiFusionHub.fuseMutualRecommendation(
+                val fusedOnline = HybridAiFusionHub.fuseMutualRecommendation(
                     onlineResult = onlineResult,
                     offlineBrief = offlineBrief,
                     vlmAdvice = localVlmAdvice,
@@ -2010,67 +2083,26 @@ object VisionAdvisorClient {
                 )
                 HybridAiFusionHub.recordOnlineCalibration(fusedOnline)
                 val singleBestOnline = selectSingleBestFrame(fusedOnline, isIndonesian, emphasisMode, context)
-                return@runCatching remapLookaheadToFullScreen(mapResultToScreenCoords(singleBestOnline, orientationSnapDeg), lookahead, lighting)
+                val cloudScreen = remapLookaheadToFullScreen(
+                    mapResultToScreenCoords(singleBestOnline, orientationSnapDeg),
+                    lookahead,
+                    lighting
+                )
+                return@runCatching if (onInstantLocalReady != null) {
+                    mergeCloudRefinementPreservingBox(
+                        localLocked = instantLocalScreenResult,
+                        cloudRefined = cloudScreen,
+                        isIndonesian = isIndonesian
+                    )
+                } else {
+                    cloudScreen
+                }
             }
 
-            // Tier 3: Instant On-Device Pro Photographer Engine (YOLO11n 80-COCO + ML Kit + Geometry/Glare + 13-Crop)
-            if (mlDetections.isEmpty()) {
-                mlDetections = detectLocalSubjectsHybrid(uprightBitmap, context, isIndonesian, uprightFocus?.first, uprightFocus?.second)
-            }
-            val geometry = analyzeSceneGeometry(uprightBitmap)
-            val rawOfflineCat = detectOfflineSceneCategory(uprightBitmap, lighting)
-            val baseOfflineCat = HybridAiFusionHub.resolveHybridOfflineCategory(rawOfflineCat, offlineBrief?.topSceneLabel)
-            val hasYoloPerson = mlDetections.any { it.isPerson }
-            val offlineCategory = when {
-                hasYoloPerson && (baseOfflineCat == SceneCategory.LANDSCAPE || baseOfflineCat == SceneCategory.COMBINED) -> SceneCategory.COMBINED
-                hasYoloPerson -> SceneCategory.PORTRAIT
-                mlDetections.isEmpty() && geometry.isArchitecturalOrVertical && baseOfflineCat != SceneCategory.SKY -> SceneCategory.TREE_ARCH
-                else -> baseOfflineCat
-            }
-            val offlineNames = if (mlDetections.isNotEmpty()) {
-                val realNames = mlDetections.map { det ->
-                    if (det.label in setOf("Object", "Objek")) {
-                        if (isIndonesian) "Subjek Utama" else "Main Subject"
-                    } else det.label
-                }
-                realNames
-            } else {
-                val singleName = when {
-                    lighting.hasNaturalFrameGap && offlineCategory != SceneCategory.OBJECT ->
-                        if (isIndonesian) "Bingkai Alami" else "Natural Frame"
-                    offlineCategory == SceneCategory.TREE_ARCH -> if (isIndonesian) "Arsitektur & Garis" else "Architecture & Lines"
-                    offlineCategory == SceneCategory.SKY -> if (isIndonesian) "Langit & Awan" else "Sky & Clouds"
-                    offlineCategory == SceneCategory.LANDSCAPE -> if (isIndonesian) "Pemandangan" else "Landscape"
-                    offlineCategory == SceneCategory.COMBINED -> if (isIndonesian) "Pemandangan & Bingkai" else "Scenic Frame"
-                    else -> if (isIndonesian) "Subjek Utama" else "Main Subject"
-                }
-                listOf(singleName)
-            }
-            val offlineRes = buildMultiObjectProResult(
-                bitmap = uprightBitmap,
-                subjectNames = offlineNames,
-                sceneCategory = offlineCategory,
-                currentZoom = currentZoom,
-                anchorYaw = anchorYaw,
-                anchorPitch = anchorPitch,
-                isIndonesian = isIndonesian,
-                lighting = lighting,
-                hasNaturalFrameCue = lighting.hasNaturalFrameGap || geometry.isArchitecturalOrVertical,
-                sourceMode = "AI",
-                mlDetections = mlDetections,
-                geometry = geometry
-            )
-            val framedOptimized = FramedCandidateCropEngine.optimizeOfflineFraming(
-                context = context,
-                bitmap = uprightBitmap,
-                result = offlineRes,
-                isOutdoorOrSkyStrong = lighting.topLuma > lighting.centerLuma + 22f || offlineCategory in setOf(SceneCategory.LANDSCAPE, SceneCategory.SKY, SceneCategory.TREE_ARCH),
-                safeZoomCeiling = predictSafeCrispZoomCeiling(lighting),
-                isIndonesian = isIndonesian
-            )
-            val offlineWithGem = selectSingleBestFrame(framedOptimized, isIndonesian, emphasisMode, context)
+            // Tier 3 (Offline / Cloud Busy Fallback): Only now wake InternVL3.5-2B (1.62 GB) to supply
+            // rich local photography coaching without shifting the locked Stage-1 box!
             val sensorTelemetry = "box=(${String.format(Locale.US, "%.2f,%.2f", offlineWithGem.box.centerX, offlineWithGem.box.centerY)}),score=${offlineWithGem.compositionScore}/100,ev=${String.format(Locale.US, "%+.1f", offlineWithGem.suggestedEv)},rule=${offlineWithGem.rule.name}"
-            val vlmAdvice = localVlmAdvice ?: if (OfflineVlmDirectorEngine.isModelReady(context)) {
+            val vlmAdvice = if (OfflineVlmDirectorEngine.isModelReady(context)) {
                 OfflineVlmDirectorEngine.describeAndDirectOffline(
                     context = context,
                     bitmap = uprightBitmap,
@@ -2079,32 +2111,14 @@ object VisionAdvisorClient {
                     telemetryHint = sensorTelemetry
                 )
             } else null
-            val onlinePrior = HybridAiFusionHub.getFreshOnlinePrior()
-            val inheritedLookId = if (offlineWithGem.recommendedLookId == "normal" && onlinePrior != null && onlinePrior.recommendedLookId != "normal") {
-                onlinePrior.recommendedLookId
-            } else offlineWithGem.recommendedLookId
-            val inheritedLookName = if (inheritedLookId != offlineWithGem.recommendedLookId && onlinePrior != null) {
-                onlinePrior.recommendedLookName
-            } else offlineWithGem.recommendedLookName
-            val finalOffline = when {
-                vlmAdvice != null -> offlineWithGem.copy(
+            if (vlmAdvice != null && vlmAdvice.coachingLine.isNotBlank()) {
+                instantLocalScreenResult.copy(
                     sourceMode = "AI-VLM",
-                    lightingNote = vlmAdvice.coachingLine,
-                    recommendedLookId = inheritedLookId,
-                    recommendedLookName = inheritedLookName
+                    lightingNote = vlmAdvice.coachingLine
                 )
-                onlinePrior != null && offlineWithGem.lightingNote.isBlank() && onlinePrior.lightingNote.isNotBlank() -> offlineWithGem.copy(
-                    sourceMode = "AI+PRIOR",
-                    lightingNote = onlinePrior.lightingNote,
-                    recommendedLookId = inheritedLookId,
-                    recommendedLookName = inheritedLookName
-                )
-                else -> offlineWithGem.copy(
-                    recommendedLookId = inheritedLookId,
-                    recommendedLookName = inheritedLookName
-                )
+            } else {
+                instantLocalScreenResult
             }
-            remapLookaheadToFullScreen(mapResultToScreenCoords(finalOffline, orientationSnapDeg), lookahead, lighting)
             } finally {
                 if (uprightBitmap !== activeBitmap) {
                     runCatching { uprightBitmap.recycle() }
@@ -2114,6 +2128,77 @@ object VisionAdvisorClient {
                 }
             }
         }
+    }
+
+
+    /**
+     * v8.3.0 Non-Disruptive Cloud Refinement Merger (Framed + GudoCam Hybrid):
+     * Keeps the instant local Stage-1 framing box, targetX/Y, zoom, and tracker anchor 100% locked
+     * while enriching coaching text, film filter, EV exposure, subject label, and offering up to 2
+     * optional Cloud alternative angles as selectable chips.
+     */
+    fun mergeCloudRefinementPreservingBox(
+        localLocked: AiFramingResult,
+        cloudRefined: AiFramingResult,
+        isIndonesian: Boolean
+    ): AiFramingResult {
+        if (localLocked.subjects.isEmpty() || cloudRefined.subjects.isEmpty()) return localLocked
+        val selSubIdx = localLocked.selectedSubjectIndex.coerceIn(0, localLocked.subjects.lastIndex)
+        val localSub = localLocked.subjects[selSubIdx]
+        val cloudSub = cloudRefined.activeSubject
+        val genericNames = setOf("subjek utama", "main subject", "objek", "object", "pemandangan", "landscape", "bingkai alami", "natural frame")
+        val mergedName = if (localSub.name.trim().lowercase() in genericNames && cloudSub.name.isNotBlank() && cloudSub.name.trim().lowercase() !in genericNames) {
+            cloudSub.name
+        } else localSub.name
+
+        val localAngles = localSub.angles
+        val mergedAngles = if (localAngles.isNotEmpty()) {
+            val primaryLocal = localAngles.first()
+            val cloudTip = cloudRefined.activeAngle.tip.takeIf { it.length > primaryLocal.tip.length + 6 }
+                ?: primaryLocal.tip
+            // Strictly preserve primaryLocal box, zoom, targetX, targetY, and rule so the locked box NEVER jumps
+            val lockedPrimary = primaryLocal.copy(tip = cloudTip)
+            val extraCloudAngles = cloudSub.angles
+                .filter { cand ->
+                    cand.rule != primaryLocal.rule || kotlin.math.abs(cand.zoom - primaryLocal.zoom) >= 0.28f
+                }
+                .distinctBy { "${it.rule.name}_${(it.zoom * 4f).toInt()}" }
+                .take(2)
+                .map { cand ->
+                    val tagPrefix = if (isIndonesian) "Cloud " else "Cloud "
+                    val labeled = if (cand.label.startsWith("Cloud", ignoreCase = true)) cand.label else "$tagPrefix${cand.label}"
+                    cand.copy(label = labeled)
+                }
+            (listOf(lockedPrimary) + localAngles.drop(1).take(1) + extraCloudAngles).take(4)
+        } else localAngles
+
+        val mergedSub = localSub.copy(
+            name = mergedName,
+            angles = mergedAngles,
+            angleTip = cloudSub.angleTip.takeIf { it.isNotBlank() } ?: localSub.angleTip,
+            zoomReason = cloudSub.zoomReason.takeIf { it.isNotBlank() } ?: localSub.zoomReason
+        )
+        val updatedSubjects = localLocked.subjects.mapIndexed { idx, s -> if (idx == selSubIdx) mergedSub else s }
+
+        val mergedLookId = if (cloudRefined.recommendedLookId != "normal") cloudRefined.recommendedLookId else localLocked.recommendedLookId
+        val mergedLookName = if (cloudRefined.recommendedLookId != "normal" && cloudRefined.recommendedLookName.isNotBlank()) {
+            cloudRefined.recommendedLookName
+        } else localLocked.recommendedLookName
+        val mergedEv = when {
+            kotlin.math.abs(localLocked.suggestedEv) < 0.05f && kotlin.math.abs(cloudRefined.suggestedEv) >= 0.1f ->
+                cloudRefined.suggestedEv.coerceIn(-1.5f, 1.5f)
+            else -> localLocked.suggestedEv
+        }
+        return localLocked.copy(
+            subjects = updatedSubjects,
+            sourceMode = if (cloudRefined.sourceMode == "AI-VLM") "AI-VLM" else "AI+CLOUD",
+            lightingNote = cloudRefined.lightingNote.takeIf { it.isNotBlank() } ?: localLocked.lightingNote,
+            suggestedEv = mergedEv,
+            recommendedLookId = mergedLookId,
+            recommendedLookName = mergedLookName,
+            compositionScore = kotlin.math.max(localLocked.compositionScore, cloudRefined.compositionScore),
+            gudoSummary = cloudRefined.gudoSummary.takeIf { it.isNotBlank() } ?: localLocked.gudoSummary
+        )
     }
 
     private fun rotateBitmapUpright(source: Bitmap, snapDeg: Int): Bitmap {

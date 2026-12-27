@@ -3006,6 +3006,7 @@ fun CameraActiveScreen(
                     caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
             }.getOrDefault(false)
         }
+        val aiScanSeqRef = remember { java.util.concurrent.atomic.AtomicInteger(0) }
         val runAiAnalyze: (androidx.compose.ui.geometry.Offset?) -> Unit = { tapped ->
             if (!aiFramingState.isLoading) {
                 run {
@@ -3027,6 +3028,7 @@ fun CameraActiveScreen(
                 val snapOrient = levelState.orientationSnapDeg
                 val snapRot = levelState.rotationMatrix
                 val currentIntent = aiFramingState.intent
+                val myScanSeq = aiScanSeqRef.incrementAndGet()
                 aiScope.launch {
                     val snap = snapshotProviderRef.value?.invoke() ?: run {
                         kotlinx.coroutines.delay(160)
@@ -3047,9 +3049,6 @@ fun CameraActiveScreen(
                         }
                         val isId = AppLanguage.getCurrent(aiContext) == AppLanguage.INDONESIAN
                         val learnedHint = AiLearningMemory.buildPromptStyleHint(aiContext)
-                        // Honor the user's manual white ZoomBox frame (e.g. 38mm / 1.65x) if they sized it
-                        // before pressing AI Guide — VisionAdvisorClient automatically adds a +42% invisible
-                        // outer lookahead margin around the white frame to find the best angle!
                         val scanZoomContext = currentZoomNow.coerceAtLeast(1.0f)
                         val freshScout = aiFramingState.scoutCandidate?.takeIf {
                             (System.currentTimeMillis() - it.timestampMs) <= 4500L
@@ -3061,6 +3060,139 @@ fun CameraActiveScreen(
                             curPitch = snapPitch,
                             maxAgeMs = 6500L
                         )
+
+                        fun applyInitialFramingOnMain(framing: eu.indukto.zoombox.ai.AiFramingResult) {
+                            val anchoredFraming = if (tapped != null && framing.subjects.isNotEmpty()) {
+                                val tx = tapped.x.coerceIn(0.08f, 0.92f)
+                                val ty = tapped.y.coerceIn(0.08f, 0.92f)
+                                val selIdx = framing.selectedSubjectIndex.coerceIn(0, framing.subjects.lastIndex)
+                                val curSub = framing.subjects[selIdx]
+                                val cb = curSub.box
+                                val tapInside = tx >= cb.left - 0.08f && tx <= cb.right + 0.08f &&
+                                    ty >= cb.top - 0.08f && ty <= cb.bottom + 0.08f
+                                val tapDist = kotlin.math.hypot((cb.centerX - tx).toDouble(), (cb.centerY - ty).toDouble()).toFloat()
+                                val finalBox = if (tapInside && tapDist <= 0.16f && cb.width <= 0.42f && cb.height <= 0.44f) {
+                                    cb
+                                } else {
+                                    val w = cb.width.coerceIn(0.14f, 0.26f)
+                                    val h = cb.height.coerceIn(0.15f, 0.28f)
+                                    eu.indukto.zoombox.ai.AiNormalizedBox(
+                                        top = (ty - h * 0.5f).coerceIn(0.04f, 0.96f - h),
+                                        left = (tx - w * 0.5f).coerceIn(0.04f, 0.96f - w),
+                                        bottom = (ty + h * 0.5f).coerceIn(0.04f + h, 0.96f),
+                                        right = (tx + w * 0.5f).coerceIn(0.04f + w, 0.96f)
+                                    ).clamped()
+                                }
+                                val adaptiveZ = VisionAdvisorClient.computeDistanceAdaptiveZoom(finalBox, curSub.sceneCategory)
+                                val updatedAngles = curSub.angles.mapIndexed { idx, ang ->
+                                    val newZ = if (idx == 0) {
+                                        val span = kotlin.math.max(finalBox.width, finalBox.height)
+                                        val isScenic = curSub.sceneCategory in setOf(
+                                            eu.indukto.zoombox.ai.SceneCategory.LANDSCAPE,
+                                            eu.indukto.zoombox.ai.SceneCategory.TREE_ARCH,
+                                            eu.indukto.zoombox.ai.SceneCategory.COMBINED,
+                                            eu.indukto.zoombox.ai.SceneCategory.SKY
+                                        )
+                                        if (span < 0.30f) kotlin.math.max(ang.zoom, adaptiveZ).coerceIn(1.25f, 4.2f)
+                                        else if (isScenic) kotlin.math.max(ang.zoom, 1.75f).coerceIn(1.60f, 3.6f)
+                                        else if (span > 0.66f) kotlin.math.min(ang.zoom, adaptiveZ).coerceIn(1.25f, 1.55f)
+                                        else adaptiveZ.coerceIn(1.25f, 4.2f)
+                                    } else ang.zoom.coerceIn(1.25f, 4.5f)
+                                    val mm = (23f * newZ + 0.5f).toInt().coerceAtLeast(29)
+                                    val newLabel = ang.label.replace(Regex("""\b\d{2,3}\s*mm\b""", RegexOption.IGNORE_CASE), "${mm}mm")
+                                    ang.copy(box = finalBox, zoom = newZ, label = newLabel)
+                                }
+                                val rotTapBox = VisionAdvisorClient.reframeToRuleOfThirds(finalBox)
+                                val rotTapAngles = updatedAngles.map { it.copy(box = rotTapBox) }
+                                val updatedSub = curSub.copy(box = rotTapBox, angles = rotTapAngles)
+                                framing.copy(
+                                    subjects = listOf(updatedSub),
+                                    anchorYaw = snapYaw,
+                                    anchorPitch = snapPitch,
+                                    anchorRotation = snapRot
+                                )
+                            } else {
+                                framing.copy(
+                                    anchorYaw = snapYaw,
+                                    anchorPitch = snapPitch,
+                                    anchorRotation = snapRot
+                                )
+                            }.let { rawAnchored ->
+                                if (rawAnchored.subjects.size <= 1) rawAnchored
+                                else {
+                                    val deduped = mutableListOf<eu.indukto.zoombox.ai.AiDetectedSubject>()
+                                    for (sub in rawAnchored.subjects) {
+                                        val dup = deduped.any { prev ->
+                                            prev.name.equals(sub.name, ignoreCase = true) &&
+                                                kotlin.math.hypot(
+                                                    (prev.box.centerX - sub.box.centerX).toDouble(),
+                                                    (prev.box.centerY - sub.box.centerY).toDouble()
+                                                ) < 0.09
+                                        }
+                                        if (!dup) deduped.add(sub)
+                                    }
+                                    val nameTotals = deduped.groupingBy { it.name.trim().lowercase() }.eachCount()
+                                    val nameCounters = HashMap<String, Int>()
+                                    val disambiguated = deduped.map { sub ->
+                                        val key = sub.name.trim().lowercase()
+                                        if ((nameTotals[key] ?: 0) > 1) {
+                                            val n = (nameCounters[key] ?: 0) + 1
+                                            nameCounters[key] = n
+                                            sub.copy(name = "${sub.name.trim()} $n")
+                                        } else sub
+                                    }
+                                    rawAnchored.copy(
+                                        subjects = disambiguated,
+                                        selectedSubjectIndex = rawAnchored.selectedSubjectIndex.coerceIn(0, disambiguated.lastIndex)
+                                    )
+                                }
+                            }
+                            val isOpenScenicGyroOnly = tapped == null && anchoredFraming.sceneCategory in setOf(
+                                eu.indukto.zoombox.ai.SceneCategory.SKY,
+                                eu.indukto.zoombox.ai.SceneCategory.LANDSCAPE,
+                                eu.indukto.zoombox.ai.SceneCategory.TREE_ARCH
+                            )
+                            if (!isOpenScenicGyroOnly) {
+                                runCatching { subjectTracker.initialize(snap, anchoredFraming.box) }
+                            }
+                            if (aiFramingState.soundFxEnabled) {
+                                aiScope.launch { AiSoundFx.playTick() }
+                            }
+                            if (tapped != null) {
+                                if (anchoredFraming.suggestedEv != 0f) {
+                                    runCatching { viewModel.setExposure(anchoredFraming.suggestedEv.coerceIn(-2.0f, 2.0f)) }
+                                }
+                                val tapZoom = anchoredFraming.activeAngle.zoom
+                                if (!isFrontCamera && tapZoom > 1.04f) {
+                                    runCatching { viewModel.setZoom(tapZoom.coerceIn(1.0f, 6.0f)) }
+                                }
+                            } else if (!isFrontCamera) {
+                                runCatching { viewModel.setZoom(1.0f) }
+                            }
+                            val lensEnhancedFraming = VisionAdvisorClient.computeSmartLensSuggestion(
+                                result = anchoredFraming,
+                                hasUltrawide = hardwareProfile.hasUltrawide,
+                                hasOpticalTele = hardwareProfile.hasOpticalTelephoto,
+                                activeLensRole = selectedLensRole,
+                                isIndonesian = isId
+                            )
+                            aiResultShownAtMs = System.currentTimeMillis()
+                            aiLockedInSession = false
+                            aiFramingState = aiFramingState.copy(
+                                stage = AiFlowStage.ALIGN_CAMERA,
+                                result = lensEnhancedFraming,
+                                gudoStage2ZoomConfirmed = false,
+                                trackedCenterX = if (isOpenScenicGyroOnly) null else anchoredFraming.box.centerX,
+                                trackedCenterY = if (isOpenScenicGyroOnly) null else anchoredFraming.box.centerY,
+                                trackedWidth = if (isOpenScenicGyroOnly) null else anchoredFraming.box.width,
+                                trackedHeight = if (isOpenScenicGyroOnly) null else anchoredFraming.box.height,
+                                error = null,
+                                showBoxOverlay = true,
+                                tappedPoint = null
+                            )
+                        }
+
+                        var localDelivered = false
                         val res = try {
                             VisionAdvisorClient.analyzeFrame(
                                 bitmap = snap,
@@ -3080,160 +3212,48 @@ fun CameraActiveScreen(
                                 previousScoutBitmap = if (tapped == null) prevSnapPair?.first else null,
                                 previousScoutDeltaDeg = prevSnapPair?.second ?: 0f,
                                 motionIntent = motionIntentNow,
-                                emphasisMode = aiFramingState.emphasisMode
+                                emphasisMode = aiFramingState.emphasisMode,
+                                onInstantLocalReady = { instantLocal ->
+                                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                        if (aiScanSeqRef.get() == myScanSeq && aiFramingState.stage != AiFlowStage.IDLE) {
+                                            localDelivered = true
+                                            applyInitialFramingOnMain(instantLocal)
+                                        }
+                                    }
+                                }
                             )
                         } finally {
                             prevSnapPair?.first?.let { bmp -> runCatching { if (!bmp.isRecycled) bmp.recycle() } }
                         }
                         res.fold(
                             onSuccess = { framing ->
-                                // If the user tapped a specific subject, guarantee the box & tracker anchor
-                                // right on the tapped point (preventing AI box drift onto background roof/floor)
-                                // and scale zoom automatically for distant/small tapped subjects!
-                                val anchoredFraming = if (tapped != null && framing.subjects.isNotEmpty()) {
-                                    val tx = tapped.x.coerceIn(0.08f, 0.92f)
-                                    val ty = tapped.y.coerceIn(0.08f, 0.92f)
-                                    val selIdx = framing.selectedSubjectIndex.coerceIn(0, framing.subjects.lastIndex)
-                                    val curSub = framing.subjects[selIdx]
-                                    val cb = curSub.box
-                                    val tapInside = tx >= cb.left - 0.08f && tx <= cb.right + 0.08f &&
-                                        ty >= cb.top - 0.08f && ty <= cb.bottom + 0.08f
-                                    val tapDist = kotlin.math.hypot((cb.centerX - tx).toDouble(), (cb.centerY - ty).toDouble()).toFloat()
-                                    val finalBox = if (tapInside && tapDist <= 0.16f && cb.width <= 0.42f && cb.height <= 0.44f) {
-                                        cb
-                                    } else {
-                                        val w = cb.width.coerceIn(0.14f, 0.26f)
-                                        val h = cb.height.coerceIn(0.15f, 0.28f)
-                                        eu.indukto.zoombox.ai.AiNormalizedBox(
-                                            top = (ty - h * 0.5f).coerceIn(0.04f, 0.96f - h),
-                                            left = (tx - w * 0.5f).coerceIn(0.04f, 0.96f - w),
-                                            bottom = (ty + h * 0.5f).coerceIn(0.04f + h, 0.96f),
-                                            right = (tx + w * 0.5f).coerceIn(0.04f + w, 0.96f)
-                                        ).clamped()
-                                    }
-                                    val adaptiveZ = VisionAdvisorClient.computeDistanceAdaptiveZoom(finalBox, curSub.sceneCategory)
-                                    val updatedAngles = curSub.angles.mapIndexed { idx, ang ->
-                                        val newZ = if (idx == 0) {
-                                            val span = kotlin.math.max(finalBox.width, finalBox.height)
-                                            val isScenic = curSub.sceneCategory in setOf(
-                                                eu.indukto.zoombox.ai.SceneCategory.LANDSCAPE,
-                                                eu.indukto.zoombox.ai.SceneCategory.TREE_ARCH,
-                                                eu.indukto.zoombox.ai.SceneCategory.COMBINED,
-                                                eu.indukto.zoombox.ai.SceneCategory.SKY
-                                            )
-                                            if (span < 0.30f) kotlin.math.max(ang.zoom, adaptiveZ).coerceIn(1.25f, 4.2f)
-                                            else if (isScenic) kotlin.math.max(ang.zoom, 1.75f).coerceIn(1.60f, 3.6f)
-                                            else if (span > 0.66f) kotlin.math.min(ang.zoom, adaptiveZ).coerceIn(1.25f, 1.55f)
-                                            else adaptiveZ.coerceIn(1.25f, 4.2f)
-                                        } else ang.zoom.coerceIn(1.25f, 4.5f)
-                                        val mm = (23f * newZ + 0.5f).toInt().coerceAtLeast(29)
-                                        val newLabel = ang.label.replace(Regex("""\b\d{2,3}\s*mm\b""", RegexOption.IGNORE_CASE), "${mm}mm")
-                                        ang.copy(box = finalBox, zoom = newZ, label = newLabel)
-                                    }
-                                    val rotTapBox = VisionAdvisorClient.reframeToRuleOfThirds(finalBox)
-                                    val rotTapAngles = updatedAngles.map { it.copy(box = rotTapBox) }
-                                    val updatedSub = curSub.copy(box = rotTapBox, angles = rotTapAngles)
-                                    val newSubs = listOf(updatedSub)
-                                    framing.copy(
-                                        subjects = newSubs,
-                                        anchorYaw = snapYaw,
-                                        anchorPitch = snapPitch,
-                                        anchorRotation = snapRot
-                                    )
-                                } else {
-                                    framing.copy(
-                                        anchorYaw = snapYaw,
-                                        anchorPitch = snapPitch,
-                                        anchorRotation = snapRot
-                                    )
-                                }.let { rawAnchored ->
-                                    if (rawAnchored.subjects.size <= 1) rawAnchored
-                                    else {
-                                        val deduped = mutableListOf<eu.indukto.zoombox.ai.AiDetectedSubject>()
-                                        for (sub in rawAnchored.subjects) {
-                                            val dup = deduped.any { prev ->
-                                                prev.name.equals(sub.name, ignoreCase = true) &&
-                                                    kotlin.math.hypot(
-                                                        (prev.box.centerX - sub.box.centerX).toDouble(),
-                                                        (prev.box.centerY - sub.box.centerY).toDouble()
-                                                    ) < 0.09
-                                            }
-                                            if (!dup) deduped.add(sub)
-                                        }
-                                        val nameTotals = deduped.groupingBy { it.name.trim().lowercase() }.eachCount()
-                                        val nameCounters = HashMap<String, Int>()
-                                        val disambiguated = deduped.map { sub ->
-                                            val key = sub.name.trim().lowercase()
-                                            if ((nameTotals[key] ?: 0) > 1) {
-                                                val n = (nameCounters[key] ?: 0) + 1
-                                                nameCounters[key] = n
-                                                sub.copy(name = "${sub.name.trim()} $n")
-                                            } else sub
-                                        }
-                                        rawAnchored.copy(
-                                            subjects = disambiguated,
-                                            selectedSubjectIndex = rawAnchored.selectedSubjectIndex.coerceIn(0, disambiguated.lastIndex)
+                                if (aiScanSeqRef.get() != myScanSeq) return@fold
+                                if (localDelivered) {
+                                    // Stage 2 Background Cloud Refinement (Framed + GudoCam Hybrid):
+                                    // Enrich coaching text, filter, EV & optional Cloud angle chips
+                                    // WITHOUT shifting the locked framing box or interrupting tracking!
+                                    val curResult = aiFramingState.result
+                                    if (curResult != null && aiFramingState.stage != AiFlowStage.IDLE) {
+                                        val nonDisruptive = VisionAdvisorClient.mergeCloudRefinementPreservingBox(
+                                            localLocked = curResult,
+                                            cloudRefined = framing,
+                                            isIndonesian = isId
                                         )
+                                        aiFramingState = aiFramingState.copy(result = nonDisruptive)
                                     }
+                                } else {
+                                    applyInitialFramingOnMain(framing)
                                 }
-                                // Open scenic scenes (SKY / LANDSCAPE without explicit user tap) have no discrete
-                                // patch to track visually; use pure 1:1 real-FOV gyroscope so tilting up toward
-                                // the sky or panning across a landscape is NEVER hijacked by noisy patch drift!
-                                // Static world scenes (SKY, LANDSCAPE, TREE_ARCH without explicit user tap)
-                                // use pure 3D world-locked Game Gyro so the yellow frame NEVER jumps or switches targets!
-                                val isOpenScenicGyroOnly = tapped == null && anchoredFraming.sceneCategory in setOf(
-                                    eu.indukto.zoombox.ai.SceneCategory.SKY,
-                                    eu.indukto.zoombox.ai.SceneCategory.LANDSCAPE,
-                                    eu.indukto.zoombox.ai.SceneCategory.TREE_ARCH
-                                )
-                                if (!isOpenScenicGyroOnly) {
-                                    runCatching { subjectTracker.initialize(snap, anchoredFraming.box) }
-                                }
-                                if (aiFramingState.soundFxEnabled) {
-                                    aiScope.launch { AiSoundFx.playTick() }
-                                }
-                                // Cinematic AI Compose flow (reference video): stay at 1.0x while user aims at the
-                                // colored ring, then trigger the glowing crop-frame -> smooth full-viewfinder auto-zoom on LOCK!
-                                if (tapped != null) {
-                                    if (anchoredFraming.suggestedEv != 0f) {
-                                        runCatching { viewModel.setExposure(anchoredFraming.suggestedEv.coerceIn(-2.0f, 2.0f)) }
-                                    }
-                                    val tapZoom = anchoredFraming.activeAngle.zoom
-                                    if (!isFrontCamera && tapZoom > 1.04f) {
-                                        runCatching { viewModel.setZoom(tapZoom.coerceIn(1.0f, 6.0f)) }
-                                    }
-                                } else if (!isFrontCamera) {
-                                    runCatching { viewModel.setZoom(1.0f) }
-                                }
-                                val lensEnhancedFraming = VisionAdvisorClient.computeSmartLensSuggestion(
-                                    result = anchoredFraming,
-                                    hasUltrawide = hardwareProfile.hasUltrawide,
-                                    hasOpticalTele = hardwareProfile.hasOpticalTelephoto,
-                                    activeLensRole = selectedLensRole,
-                                    isIndonesian = isId
-                                )
-                                aiResultShownAtMs = System.currentTimeMillis()
-                                aiLockedInSession = false
-                                aiFramingState = aiFramingState.copy(
-                                    stage = AiFlowStage.ALIGN_CAMERA,
-                                    result = lensEnhancedFraming,
-                                    gudoStage2ZoomConfirmed = false,
-                                    trackedCenterX = if (isOpenScenicGyroOnly) null else anchoredFraming.box.centerX,
-                                    trackedCenterY = if (isOpenScenicGyroOnly) null else anchoredFraming.box.centerY,
-                                    trackedWidth = if (isOpenScenicGyroOnly) null else anchoredFraming.box.width,
-                                    trackedHeight = if (isOpenScenicGyroOnly) null else anchoredFraming.box.height,
-                                    error = null,
-                                    showBoxOverlay = true,
-                                    tappedPoint = null
-                                )
                             },
                             onFailure = {
-                                aiFramingState = aiFramingState.copy(
-                                    stage = AiFlowStage.IDLE,
-                                    tappedPoint = null,
-                                    error = it.message ?: "Gagal menganalisis adegan.",
-                                    showInfoDialog = true
-                                )
+                                if (!localDelivered && aiScanSeqRef.get() == myScanSeq) {
+                                    aiFramingState = aiFramingState.copy(
+                                        stage = AiFlowStage.IDLE,
+                                        tappedPoint = null,
+                                        error = it.message ?: "Gagal menganalisis adegan.",
+                                        showInfoDialog = true
+                                    )
+                                }
                             }
                         )
                     }
