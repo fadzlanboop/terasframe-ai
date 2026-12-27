@@ -189,4 +189,65 @@ object SemanticPortraitRefiner {
             }
         }
     }
+
+    /**
+     * v6.3.2 Apple Photonic-Style AI Portrait Skin-Tone Protection.
+     *
+     * Uses the MediaPipe 6-class skin mask (`face-skin + body-skin`) to gently warm and
+     * protect human skin luminosity against Samsung's cool-grey / pale cast while leaving
+     * hair, eyes, clothes, and background 100% untouched.
+     */
+    fun refinePortraitSkinToneInPlace(bitmap: Bitmap, skinMask: SkinMaskResult?): Bitmap {
+        if (skinMask == null || skinMask.skinCoverage < 0.025f) return bitmap
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0) return bitmap
+
+        val out = if (bitmap.isMutable && bitmap.config == Bitmap.Config.ARGB_8888) {
+            bitmap
+        } else {
+            bitmap.copy(Bitmap.Config.ARGB_8888, true) ?: return bitmap
+        }
+
+        val mw = skinMask.width
+        val mh = skinMask.height
+        val weights = skinMask.skinWeights
+        val rowBuf = IntArray(w)
+        for (y in 0 until h) {
+            val my = ((y * mh) / h).coerceIn(0, mh - 1)
+            val mRow = my * mw
+            out.getPixels(rowBuf, 0, w, 0, y, w, 1)
+            var modified = false
+            for (x in 0 until w) {
+                val mx = ((x * mw) / w).coerceIn(0, mw - 1)
+                val sw = weights[mRow + mx]
+                if (sw > 0.35f) {
+                    val p = rowBuf[x]
+                    val a = p ushr 24
+                    var r = ((p ushr 16) and 0xFF) / 255f
+                    var g = ((p ushr 8) and 0xFF) / 255f
+                    var b = (p and 0xFF) / 255f
+                    val luma = 0.2126f * r + 0.7152f * g + 0.0722f * b
+                    // Soft fade in deep shadows (<0.12) and bright specular highlights (>0.88)
+                    val lGate = ((luma - 0.10f) / 0.14f).coerceIn(0f, 1f) *
+                        ((0.92f - luma) / 0.14f).coerceIn(0f, 1f)
+                    val k = ((sw - 0.35f) / 0.65f).coerceIn(0f, 1f) * lGate
+                    if (k > 0.01f) {
+                        // Gentle Apple warm-peach skin radiance (+2% shadow face lift, -cool cast)
+                        val lift = 1f + 0.022f * k * (1f - luma)
+                        r = (r * lift + 0.012f * k).coerceIn(0f, 1f)
+                        g = (g * lift + 0.003f * k).coerceIn(0f, 1f)
+                        b = (b * lift - 0.013f * k).coerceIn(0f, 1f)
+                        val nr = (r * 255f + 0.5f).toInt().coerceIn(0, 255)
+                        val ng = (g * 255f + 0.5f).toInt().coerceIn(0, 255)
+                        val nb = (b * 255f + 0.5f).toInt().coerceIn(0, 255)
+                        rowBuf[x] = (a shl 24) or (nr shl 16) or (ng shl 8) or nb
+                        modified = true
+                    }
+                }
+            }
+            if (modified) out.setPixels(rowBuf, 0, w, 0, y, w, 1)
+        }
+        return out
+    }
 }

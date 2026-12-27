@@ -2218,6 +2218,27 @@ class CameraViewModel @JvmOverloads constructor(
                 finalBitmap = nightResult
             }
 
+            // v6.2.9 Anti-Samsung Cool-Blue ISP Neutralizer: removes fake cool-blue glow
+            // on indoor concrete/batako walls, white tiles, and shadow edges while protecting
+            // real vibrant outdoor blue skies.
+            val neutralResult = try {
+                eu.indukto.zoombox.color.SamsungCoolCastNeutralizer.neutralize(
+                    source = finalBitmap,
+                    lookId = lookId,
+                    userTemperature = _temperature.value
+                )
+            } catch (e: OutOfMemoryError) {
+                Log.w("CameraViewModel", "Cool-cast neutralizer skipped due to low memory", e)
+                finalBitmap
+            } catch (e: Exception) {
+                Log.w("CameraViewModel", "Cool-cast neutralizer failed; keeping original", e)
+                finalBitmap
+            }
+            if (neutralResult !== finalBitmap) {
+                finalBitmap.recycle()
+                finalBitmap = neutralResult
+            }
+
             val hdrResult = try {
                 AiHdrEnhancer.enhance(
                     finalBitmap,
@@ -2254,25 +2275,54 @@ class CameraViewModel @JvmOverloads constructor(
                 finalBitmap = srResult
             }
 
-            // v6.2.0 Zero-Copy MediaPipe 6-Class Semantic Skin Protection + Optical Micro-Contrast
-            val skinMask = try {
-                eu.indukto.zoombox.color.SemanticPortraitRefiner.extractSkinMask(context, finalBitmap)
-            } catch (_: Throwable) { null }
-            val crispResult = try {
-                eu.indukto.zoombox.color.OpticalMicroContrastEngine.enhanceInPlace(
-                    source = finalBitmap,
-                    skinMask = skinMask
-                )
-            } catch (e: OutOfMemoryError) {
-                Log.w("CameraViewModel", "Micro-contrast skipped due to low memory", e)
-                finalBitmap
-            } catch (e: Exception) {
-                Log.w("CameraViewModel", "Micro-contrast failed; keeping original", e)
-                finalBitmap
+            // v6.2.4 Optical Micro-Contrast + Semantic Skin Protection:
+            // Only apply micro-contrast on zoomed crops (>= 1.35x) so native 1x captures
+            // keep organic lens texture without double-sharpening Samsung's 15 MP sensor.
+            // v6.3.2 AI Portrait Skin-Tone Protection (reuses MediaPipe selfie_multiclass_256x256
+            // for both portrait skin radiance on Standard look AND micro-contrast skin protection on zoom).
+            val needSkinMask = (lookId == "normal") || (residualDigitalZoom >= 1.35f)
+            val sharedSkinMask = if (needSkinMask) {
+                try {
+                    eu.indukto.zoombox.color.SemanticPortraitRefiner.extractSkinMask(context, finalBitmap)
+                } catch (_: Throwable) { null }
+            } else null
+
+            if (lookId == "normal" && sharedSkinMask != null) {
+                val skinResult = try {
+                    eu.indukto.zoombox.color.SemanticPortraitRefiner.refinePortraitSkinToneInPlace(
+                        bitmap = finalBitmap,
+                        skinMask = sharedSkinMask
+                    )
+                } catch (e: OutOfMemoryError) {
+                    Log.w("CameraViewModel", "Portrait skin refine skipped due to low memory", e)
+                    finalBitmap
+                } catch (e: Exception) {
+                    Log.w("CameraViewModel", "Portrait skin refine failed; keeping original", e)
+                    finalBitmap
+                }
+                if (skinResult !== finalBitmap) {
+                    finalBitmap.recycle()
+                    finalBitmap = skinResult
+                }
             }
-            if (crispResult !== finalBitmap) {
-                finalBitmap.recycle()
-                finalBitmap = crispResult
+
+            if (residualDigitalZoom >= 1.35f) {
+                val crispResult = try {
+                    eu.indukto.zoombox.color.OpticalMicroContrastEngine.enhanceInPlace(
+                        source = finalBitmap,
+                        skinMask = sharedSkinMask
+                    )
+                } catch (e: OutOfMemoryError) {
+                    Log.w("CameraViewModel", "Micro-contrast skipped due to low memory", e)
+                    finalBitmap
+                } catch (e: Exception) {
+                    Log.w("CameraViewModel", "Micro-contrast failed; keeping original", e)
+                    finalBitmap
+                }
+                if (crispResult !== finalBitmap) {
+                    finalBitmap.recycle()
+                    finalBitmap = crispResult
+                }
             }
         }
 

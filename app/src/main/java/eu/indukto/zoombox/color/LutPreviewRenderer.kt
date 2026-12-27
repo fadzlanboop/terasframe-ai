@@ -1500,6 +1500,33 @@ class LutPreviewRenderer(
                     c = mix(c, blurred, uSoftFocus);
                 }
 
+                // ── 0b. v6.3.2 Live Viewfinder GPU Parity (Anti-Cool-Blue + Green-Tint Guard) ──
+                // Mirrors SamsungCoolCastNeutralizer in real time on the live camera preview
+                // when user hasn't dialed a manual cool shift, while protecting vivid blue skies.
+                if (uTemperature >= -0.05) {
+                    float pvMax = max(c.r, max(c.g, c.b));
+                    float pvMin = min(c.r, min(c.g, c.b));
+                    float pvSat = pvMax > 0.0001 ? (pvMax - pvMin) / pvMax : 0.0;
+                    float pvLuma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+                    float pvBlueEx = max(c.b - c.r, 0.0);
+                    if (pvBlueEx > 0.010 && pvLuma > 0.02 && pvLuma < 0.995) {
+                        float pvHasCool = smoothstep(0.010, 0.045, pvBlueEx) * smoothstep(-0.01, 0.015, c.b - c.g * 0.95);
+                        float pvChromaGate = 1.0 - smoothstep(0.13, 0.22, pvBlueEx);
+                        float pvSatGate = 1.0 - smoothstep(0.32, 0.54, pvSat);
+                        float pvMask = pvHasCool * max(pvChromaGate, pvSatGate) * 0.78;
+                        vec3 pvNeu = clamp(vec3(pvLuma * 1.016, pvLuma * 1.002, pvLuma * 0.976), 0.0, 1.0);
+                        c = mix(c, pvNeu, pvMask);
+                    }
+                    float pvGreenEx = c.g - 0.5 * (c.r + c.b);
+                    if (pvGreenEx > 0.015 && pvSat < 0.24 && pvLuma > 0.08 && pvLuma < 0.94) {
+                        float pvGMask = smoothstep(0.015, 0.055, pvGreenEx) * (1.0 - smoothstep(0.14, 0.24, pvSat)) * 0.45;
+                        float pvShift = pvGreenEx * pvGMask;
+                        c.g = clamp(c.g - pvShift * 0.65, 0.0, 1.0);
+                        c.r = clamp(c.r + pvShift * 0.38, 0.0, 1.0);
+                        c.b = clamp(c.b + pvShift * 0.27, 0.0, 1.0);
+                    }
+                }
+
                 // ── 1. White balance ──
                 c.r += uTemperature * 0.04;
                 c.b -= uTemperature * 0.04;

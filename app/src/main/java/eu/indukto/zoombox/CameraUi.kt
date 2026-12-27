@@ -121,6 +121,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -4909,14 +4910,19 @@ fun CameraActiveScreen(
                     .padding(horizontal = 24.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center
             ) {
-                // Left: Clean rounded-square Gallery thumbnail
+                // Left: Clean rounded-square Gallery thumbnail with live post-capture loading ring
+                val isProcessingPhoto = isCapturing || captureInFlight
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterStart)
                         .size(58.dp)
                         .clip(RoundedCornerShape(15.dp))
                         .background(Color(0xFF18181B))
-                        .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(15.dp))
+                        .border(
+                            width = if (isProcessingPhoto) 1.6.dp else 1.dp,
+                            color = if (isProcessingPhoto) Color(0xFFFFD60A).copy(alpha = 0.80f) else Color.White.copy(alpha = 0.22f),
+                            shape = RoundedCornerShape(15.dp)
+                        )
                         .clickable {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             if (capturedPhotos.isNotEmpty()) viewModel.setSelectedPhoto(capturedPhotos.first())
@@ -4940,6 +4946,21 @@ fun CameraActiveScreen(
                             tint = Color.White.copy(alpha = 0.55f),
                             modifier = Modifier.size(25.dp).rotate(animatedControlAngle)
                         )
+                    }
+                    if (isProcessingPhoto) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black.copy(alpha = 0.56f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(26.dp),
+                                color = Color(0xFFFFD60A),
+                                trackColor = Color.White.copy(alpha = 0.24f),
+                                strokeWidth = 2.6.dp
+                            )
+                        }
                     }
                 }
 

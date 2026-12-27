@@ -582,6 +582,7 @@ class PreviewSessionManager(
     ) {
         if (characteristics == null) return
         val extender = Camera2Interop.Extender(builder)
+        applyNeutralIspBypass(extender, characteristics)
         applyEdgeMode(extender, characteristics)
         applyNoiseReductionMode(extender, characteristics)
         applyHotPixelMode(extender, characteristics)
@@ -608,6 +609,7 @@ class PreviewSessionManager(
         // NOISE_REDUCTION_MODE and TONEMAP_MODE to the HAL's CAPTURE_MODE_MAXIMIZE_QUALITY
         // default so Exynos/Samsung/Snapdragon ISPs preserve sharp texture & native contrast
         // instead of applying smudgy watercolor denoise or flat single-frame tone curves.
+        applyNeutralIspBypass(extender, characteristics)
         applyEdgeMode(extender, characteristics, preferHighQuality = allowHighQualityStillIsp)
         applyStillMinimalNoiseReduction(extender, characteristics, allowHighQualityStillIsp)
         applyHotPixelMode(extender, characteristics, preferHighQuality = allowHighQualityStillIsp)
@@ -674,6 +676,27 @@ class PreviewSessionManager(
             } ?: return null
             cameraManager.getCameraCharacteristics(id)
         } catch (_: Exception) { null }
+    }
+
+    /**
+     * v6.2.9 Hardware ISP Scene-Optimizer Lockout: explicitly disables vendor
+     * Scene Mode & Effect Mode on Samsung Exynos/Galaxy Camera2 HAL so the OEM
+     * ISP does not inject artificial cool-blue/vivid scene boosts on top of
+     * TerasFrame's own Apple Photonic Engine color pipeline.
+     */
+    private fun applyNeutralIspBypass(
+        extender: Camera2Interop.Extender<*>,
+        characteristics: CameraCharacteristics
+    ) {
+        setOptionSafe(extender, CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+        val sceneModes = characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)
+        if (sceneModes != null && sceneModes.contains(CaptureRequest.CONTROL_SCENE_MODE_DISABLED)) {
+            setOptionSafe(extender, CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_DISABLED)
+        }
+        val effects = characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_EFFECTS)
+        if (effects != null && effects.contains(CaptureRequest.CONTROL_EFFECT_MODE_OFF)) {
+            setOptionSafe(extender, CaptureRequest.CONTROL_EFFECT_MODE, CaptureRequest.CONTROL_EFFECT_MODE_OFF)
+        }
     }
 
     private fun applyEdgeMode(

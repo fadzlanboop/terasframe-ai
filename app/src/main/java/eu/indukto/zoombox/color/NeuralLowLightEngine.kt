@@ -137,10 +137,16 @@ object NeuralLowLightEngine {
                 val eb = outFloats[fi++].coerceIn(0f, 1f)
                 val lOrig = (0.2126f * or + 0.7152f * og + 0.0722f * ob).coerceAtLeast(0.025f)
                 val lEnh = (0.2126f * er + 0.7152f * eg + 0.0722f * eb)
-                val rawGain = (lEnh / lOrig).coerceIn(0.95f, 2.25f)
-                // Fade gain smoothly toward 1.0 on bright light sources (>0.78) to prevent blowout
-                val hiGuard = if (lOrig > 0.78f) ((1f - lOrig) / 0.22f).coerceIn(0f, 1f) else 1f
-                gainMap[i] = 1f + (rawGain - 1f) * blendStrength * hiGuard
+                val rawGain = (lEnh / lOrig).coerceIn(0.95f, 2.15f)
+                // v6.3.2 iPhone Night Mode Calibration:
+                // 1) Night-sky black anchor: taper gain near pure black (<0.075) so night skies stay
+                //    deep, clean ink-black instead of noisy grey-blue.
+                // 2) Neon / streetlamp anti-blowout guard: fade gain starting at 0.62 so bright
+                //    signs and lamps retain color instead of clipping to flat white.
+                val blkT = ((lOrig - 0.015f) / 0.060f).coerceIn(0f, 1f)
+                val blackAnchor = blkT * blkT * (3f - 2f * blkT)
+                val hiGuard = if (lOrig > 0.62f) ((0.96f - lOrig) / 0.34f).coerceIn(0f, 1f) else 1f
+                gainMap[i] = 1f + (rawGain - 1f) * blendStrength * hiGuard * blackAnchor
             }
 
             val out = if (bitmap.isMutable) bitmap else bitmap.copy(Bitmap.Config.ARGB_8888, true)
