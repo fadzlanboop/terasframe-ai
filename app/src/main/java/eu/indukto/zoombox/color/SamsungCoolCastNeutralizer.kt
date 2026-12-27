@@ -5,17 +5,22 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * v6.3.2 Chroma-Aware Anti-Samsung Cool-Blue & Fluorescent Green-Tint Neutralizer.
+ * v6.3.6 True Indoor-Only Sky-Safe Anti-Samsung Cool-Blue & Fluorescent Green-Tint Neutralizer.
  *
- * 1. **Cool-Blue ISP Spill Killer**: Samsung Exynos/Galaxy Camera2 HAL (Galaxy A56 5G / SM-A566B)
- *    introduces cool-blue light spill on neutral grey walls, skylight glass edges, glossy floors,
- *    and shadowed brick/concrete in mixed lighting. By gating on BOTH absolute chroma (`B - R`)
- *    and HSV saturation (extending luma up to `0.995`), indoor/mixed scenes eliminate 99%+ of
- *    fake blue spill while preserving real vivid blue objects and outdoor blue sky.
- * 2. **Fluorescent / Cheap LED Green-Tint Guard**: Under indoor TL/fluorescent or cheap white LED
- *    tubes, neutral walls and skin pick up a subtle greenish cast (`G > 0.5*(R+B)` at low
- *    saturation `S < 0.24`). Applies a gentle magenta counterbalance ONLY on low-saturation
- *    near-neutrals so real green foliage (`S >= 0.26`) stays 100% rich and untouched.
+ * Why v6.3.6 separates static LUT from scene-aware anti-blue:
+ * - A static 3D LUT cannot distinguish indoor cool white paper RGB(159,164,185) from muted
+ *   overcast blue sky RGB(140,150,165). Keeping the base LUT sky-safe and running anti-blue
+ *   ONLY in verified indoor scenes solves both without turning overcast skies gray.
+ *
+ * Scene Classification:
+ * - Outdoor (Pass A Cool-Blue OFF = 0f): Triggered if >= 2.5% blue sky OR >= 30% bright
+ *   overcast clouds are detected in the upper half of the frame.
+ * - Indoor (Pass A Cool-Blue ON):
+ *   - Bright/midtones (luma >= 0.34): Strictly cleans low-chroma/low-sat neutral cool cast
+ *     (chroma <= 0.14 AND sat <= 0.25, e.g. white paper, gray walls, ceramic floors) while
+ *     keeping real blue sky seen through windows untouched.
+ *   - Dark shadows (luma < 0.34): Smoothly expands AND-gate (chroma <= 0.30 AND sat <= 0.72)
+ *     to remove deep blue skylight spill on shadowed brick/concrete.
  */
 object SamsungCoolCastNeutralizer {
 
@@ -36,21 +41,27 @@ object SamsungCoolCastNeutralizer {
 
     /**
      * Pure-math scene classification from sampled grid ratios (unit-testable).
+     * Outdoor scenes (clear blue sky OR bright overcast clouds) set baseStrength = 0f so
+     * muted/overcast blue skies are NEVER desaturated to gray.
      */
-    fun buildSceneProfile(skyFraction: Float, coolCastFraction: Float): SceneCoolProfile {
-        val indoor = skyFraction < 0.10f
+    fun buildSceneProfile(
+        skyFraction: Float,
+        coolCastFraction: Float,
+        topBrightCloudFraction: Float = 0f
+    ): SceneCoolProfile {
+        val indoor = (skyFraction < 0.025f) && (topBrightCloudFraction < 0.30f)
         return SceneCoolProfile(
             skyFraction = skyFraction,
             coolCastFraction = coolCastFraction,
             isIndoorMixedLight = indoor,
-            maxChromaCut = if (indoor) 0.26f else 0.16f,
-            maxSatCut = if (indoor) 0.76f else 0.38f,
-            baseStrength = if (indoor) 0.94f else 0.68f
+            maxChromaCut = if (indoor) 0.30f else 0.10f,
+            maxSatCut = if (indoor) 0.72f else 0.18f,
+            baseStrength = if (indoor) 0.94f else 0.0f
         )
     }
 
     /**
-     * Pure-math single-pixel chroma-aware cool-blue & fluorescent green-tint neutralizer
+     * Pure-math single-pixel sky-safe chroma-aware cool-blue & fluorescent green-tint neutralizer
      * (unit-testable). Returns packed ARGB Int.
      */
     fun neutralizePixel(
@@ -75,21 +86,27 @@ object SamsungCoolCastNeutralizer {
 
         var changed = false
 
-        // Pass A: Chroma-Aware Cool-Blue ISP Spill Neutralizer
+        // Pass A: True Indoor-Only Chroma-Aware Cool-Blue Neutralizer (Strict AND-logic)
+        // Completely bypassed outdoors (baseStrength <= 0f) so overcast & blue skies stay 100% pure.
         val blueExcess = b - r
-        if (blueExcess > 0.008f) {
-            val hasCool = smoothstep(0.008f, 0.040f, blueExcess) * smoothstep(-0.01f, 0.015f, b - g * 0.95f)
+        if (isIndoor && baseStrength > 1e-4f && blueExcess > 0.008f) {
+            val hasCool = smoothstep(0.008f, 0.038f, blueExcess) * smoothstep(-0.01f, 0.015f, b - g * 0.95f)
             if (hasCool > 1e-4f) {
-                val chromaGate = 1f - smoothstep(maxChromaCut * 0.62f, maxChromaCut, blueExcess)
-                val satGate = 1f - smoothstep(maxSatCut * 0.65f, maxSatCut, sat)
-                val colorGate = if (isIndoor) max(chromaGate, satGate) else (chromaGate * satGate)
+                val darkShadowBlend = 1f - smoothstep(0.24f, 0.34f, luma)
+                val effChromaCut = 0.14f + (maxChromaCut - 0.14f).coerceAtLeast(0f) * darkShadowBlend
+                val effSatCut = 0.25f + (maxSatCut - 0.25f).coerceAtLeast(0f) * darkShadowBlend
+                val effStrength = 0.86f + (baseStrength - 0.86f).coerceAtLeast(0f) * darkShadowBlend
+
+                val chromaGate = 1f - smoothstep(effChromaCut * 0.75f, effChromaCut, blueExcess)
+                val satGate = 1f - smoothstep(effSatCut * 0.75f, effSatCut, sat)
+                val colorGate = chromaGate * satGate
                 if (colorGate > 1e-4f) {
                     val lumaGate = smoothstep(0.015f, 0.06f, luma) * (1f - smoothstep(0.97f, 0.999f, luma))
-                    val mask = hasCool * colorGate * lumaGate * baseStrength
+                    val mask = hasCool * colorGate * lumaGate * effStrength
                     if (mask > 1e-4f) {
-                        val rNeu = (luma * 1.016f).coerceIn(0f, 1f)
+                        val rNeu = (luma * 1.012f).coerceIn(0f, 1f)
                         val gNeu = (luma * 1.002f).coerceIn(0f, 1f)
-                        val bNeu = (luma * 0.976f).coerceIn(0f, 1f)
+                        val bNeu = (luma * 0.984f).coerceIn(0f, 1f)
                         r += (rNeu - r) * mask
                         g += (gNeu - g) * mask
                         b += (bNeu - b) * mask
@@ -99,17 +116,15 @@ object SamsungCoolCastNeutralizer {
             }
         }
 
-        // Pass B: Fluorescent / Cheap LED Green-Tint Guard (only on low-sat near-neutrals, S < 0.24)
+        // Pass B: Fluorescent / Cheap LED Green-Tint Guard (indoor near-neutrals only, S < 0.24)
         val greenExcess = g - 0.5f * (r + b)
-        if (greenExcess > 0.015f && sat < 0.24f && luma in 0.08f..0.94f) {
-            val gStrength = if (isIndoor) 0.58f else 0.35f
+        if (isIndoor && greenExcess > 0.015f && sat < 0.24f && luma in 0.08f..0.94f) {
             val gMask = smoothstep(0.015f, 0.055f, greenExcess) *
                 (1f - smoothstep(0.14f, 0.24f, sat)) *
                 smoothstep(0.08f, 0.16f, luma) *
                 (1f - smoothstep(0.86f, 0.94f, luma)) *
-                gStrength
+                0.58f
             if (gMask > 1e-4f) {
-                // Subtle magenta counterbalance preserving exact luminance
                 val shift = greenExcess * gMask
                 g = (g - shift * 0.65f).coerceIn(0f, 1f)
                 r = (r + shift * 0.38f).coerceIn(0f, 1f)
@@ -126,17 +141,18 @@ object SamsungCoolCastNeutralizer {
     }
 
     /**
-     * Scans a 24x24 grid across [bitmap] to determine whether cool-blue pixels belong to
-     * real outdoor sky or Samsung indoor/mixed-lighting cool spill.
+     * Scans a 24x24 grid across [bitmap] to classify outdoor (blue sky OR bright overcast clouds)
+     * vs indoor mixed-lighting scenes.
      */
     fun analyzeScene(bitmap: Bitmap): SceneCoolProfile {
         val w = bitmap.width
         val h = bitmap.height
-        if (w <= 0 || h <= 0) return buildSceneProfile(0f, 0f)
+        if (w <= 0 || h <= 0) return buildSceneProfile(0f, 0f, 0f)
 
         val grid = 24
         var topSamples = 0
         var topSkyCount = 0
+        var topBrightCloudCount = 0
         var totalSamples = 0
         var coolCount = 0
 
@@ -157,23 +173,29 @@ object SamsungCoolCastNeutralizer {
                 totalSamples++
                 if (isTopHalf) {
                     topSamples++
-                    if (sat > 0.40f && (b - r) > 0.14f && luma > 0.38f) {
+                    // Catch vivid cerulean, hazy pale blue, and muted overcast sky pockets
+                    if (sat > 0.18f && (b - r) > 0.08f && luma > 0.28f) {
                         topSkyCount++
                     }
+                    // Catch bright white/gray overcast cloud canopy so cloudy outdoor shots never trigger indoor mode
+                    if (luma > 0.72f && sat < 0.20f) {
+                        topBrightCloudCount++
+                    }
                 }
-                if (sat in 0.04f..0.60f && (b - r) > 0.02f && luma in 0.05f..0.97f) {
+                if (sat in 0.04f..0.55f && (b - r) > 0.02f && luma in 0.05f..0.97f) {
                     coolCount++
                 }
             }
         }
         val skyFrac = if (topSamples > 0) topSkyCount.toFloat() / topSamples else 0f
+        val cloudFrac = if (topSamples > 0) topBrightCloudCount.toFloat() / topSamples else 0f
         val coolFrac = if (totalSamples > 0) coolCount.toFloat() / totalSamples else 0f
-        return buildSceneProfile(skyFrac, coolFrac)
+        return buildSceneProfile(skyFrac, coolFrac, cloudFrac)
     }
 
     /**
-     * Neutralizes Samsung cool-blue cast & fluorescent green tint in place (or returns a mutable
-     * copy if [source] is immutable). Skips non-Standard film looks and manual cool overrides.
+     * Neutralizes Samsung indoor cool-blue cast & fluorescent green tint in place (or returns a
+     * mutable copy if [source] is immutable). Completely bypasses outdoor/overcast sky scenes.
      */
     fun neutralize(
         source: Bitmap,
@@ -186,6 +208,8 @@ object SamsungCoolCastNeutralizer {
         if (w <= 0 || h <= 0) return source
 
         val profile = analyzeScene(source)
+        if (!profile.isIndoorMixedLight) return source
+
         val out = if (source.isMutable && source.config == Bitmap.Config.ARGB_8888) {
             source
         } else {

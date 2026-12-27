@@ -1511,9 +1511,12 @@ class LutPreviewRenderer(
                     float pvBlueEx = max(c.b - c.r, 0.0);
                     if (pvBlueEx > 0.010 && pvLuma > 0.02 && pvLuma < 0.995) {
                         float pvHasCool = smoothstep(0.010, 0.045, pvBlueEx) * smoothstep(-0.01, 0.015, c.b - c.g * 0.95);
-                        float pvChromaGate = 1.0 - smoothstep(0.13, 0.22, pvBlueEx);
-                        float pvSatGate = 1.0 - smoothstep(0.32, 0.54, pvSat);
-                        float pvMask = pvHasCool * max(pvChromaGate, pvSatGate) * 0.78;
+                        float pvDarkBlend = 1.0 - smoothstep(0.22, 0.34, pvLuma);
+                        float pvChrCut = mix(0.08, 0.22, pvDarkBlend);
+                        float pvSatCut = mix(0.14, 0.54, pvDarkBlend);
+                        float pvChromaGate = 1.0 - smoothstep(pvChrCut * 0.65, pvChrCut, pvBlueEx);
+                        float pvSatGate = 1.0 - smoothstep(pvSatCut * 0.65, pvSatCut, pvSat);
+                        float pvMask = pvHasCool * (pvChromaGate * pvSatGate) * mix(0.28, 0.82, pvDarkBlend);
                         vec3 pvNeu = clamp(vec3(pvLuma * 1.016, pvLuma * 1.002, pvLuma * 0.976), 0.0, 1.0);
                         c = mix(c, pvNeu, pvMask);
                     }

@@ -774,7 +774,8 @@ class CameraViewModel @JvmOverloads constructor(
         // the reported "zoom vibrates but nothing happens" confusion.
         // Front camera excluded too: single-lens, and a zoom accepted here
         // would only leak stale into the next rear session.
-        if (_isFrontCamera.value || _selectedLensRole.value != LensRole.PRIMARY) return
+        // v6.3.7: Enable smooth hardware & AI zoom across ALL rear lenses (Ultrawide .5x, Primary 1x, Tele)
+        if (_isFrontCamera.value) return
         val clampedRatio = ratio.coerceIn(
             ZoomBoxCalculator.MIN_ZOOM_RATIO,
             ZoomBoxCalculator.MAX_ZOOM_RATIO
@@ -836,7 +837,7 @@ class CameraViewModel @JvmOverloads constructor(
             _selectedLensRole.value = finalRole
             viewModelScope.launch { prefsRepo.saveSelectedLensRole(finalRole) }
             _lensSwitchTrigger.value = _lensSwitchTrigger.value + 1
-            _digitalZoomRatio.value = if (finalRole == LensRole.PRIMARY) targetZoom.coerceIn(1.0f, 8.0f) else 1.0f
+            _digitalZoomRatio.value = targetZoom.coerceIn(1.0f, 8.0f)
             recalculateState()
             refreshRawAvailabilityForCurrentLens()
             _extensionsProbeDone.value = false
@@ -846,7 +847,7 @@ class CameraViewModel @JvmOverloads constructor(
                 prefsRepo.saveAiHdrEnabled(true)
                 prefsRepo.saveActiveExtension(CaptureExtension.NONE)
             }
-        } else if (finalRole == LensRole.PRIMARY) {
+        } else {
             setZoom(targetZoom.coerceIn(1.0f, 8.0f))
         }
     }
@@ -882,14 +883,16 @@ class CameraViewModel @JvmOverloads constructor(
                 _boxScale.value = scale
             }
             LensRole.ULTRA_WIDE -> {
-                val nativeFocal = ultraWideFocalMm.toInt()
-                _effectiveFocalLength.value = nativeFocal
-                _boxScale.value = 1f
+                val digitalZoom = _digitalZoomRatio.value
+                val effectiveFocal = (ultraWideFocalMm * digitalZoom).toInt().coerceAtLeast(ultraWideFocalMm.toInt())
+                _effectiveFocalLength.value = effectiveFocal
+                _boxScale.value = FovMapper.boxScale(ultraWideFocalMm, effectiveFocal.toFloat())
             }
             LensRole.TELE -> {
-                val nativeFocal = teleFocalMm.toInt()
-                _effectiveFocalLength.value = nativeFocal
-                _boxScale.value = 1f
+                val digitalZoom = _digitalZoomRatio.value
+                val effectiveFocal = (teleFocalMm * digitalZoom).toInt().coerceAtLeast(teleFocalMm.toInt())
+                _effectiveFocalLength.value = effectiveFocal
+                _boxScale.value = FovMapper.boxScale(teleFocalMm, effectiveFocal.toFloat())
             }
         }
     }

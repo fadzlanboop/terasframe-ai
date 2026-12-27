@@ -154,6 +154,7 @@ import androidx.compose.runtime.setValue
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import androidx.compose.ui.Alignment
@@ -528,7 +529,7 @@ private fun BoxScope.ZoomBoxOverlay(
     // leaf.
     SideEffect { onAnimatedFraction(animatedBoxWidthFraction) }
 
-    val showZoomBox = !suppressZoomBox && selectedLensRole == LensRole.PRIMARY && animatedBoxWidthFraction < 0.99f
+    val showZoomBox = !suppressZoomBox && animatedBoxWidthFraction < 0.99f
 
     // Hoisted out of the draw blocks: density lookups and Color allocations
     // run once per input change instead of on every animation frame.
@@ -2925,9 +2926,10 @@ fun CameraActiveScreen(
             if (aiFramingState.soundFxEnabled) {
                 aiScope.launch { AiSoundFx.playTing() }
             }
-            if (aiFramingState.autoZoomEnabled && !isFrontCamera && selectedLensRole == LensRole.PRIMARY) {
+            if (aiFramingState.autoZoomEnabled && !isFrontCamera) {
                 val teleThresh = (hardwareProfile.opticalTeleZoomRatio ?: 3.0f) * 0.90f
-                val shouldAutoRebindTele = autoSwitchTelephoto &&
+                val shouldAutoRebindTele = selectedLensRole == LensRole.PRIMARY &&
+                    autoSwitchTelephoto &&
                     hardwareProfile.hasOpticalTelephoto &&
                     !hardwareProfile.preferLogicalMultiCamOpticalZoom &&
                     cur.suggestedZoom >= teleThresh
@@ -3205,33 +3207,73 @@ fun CameraActiveScreen(
         }
         val triggerAiAnalyze: () -> Unit = { runAiAnalyze(null) }
 
-        // ZERO-RECOMPOSITION VSync (60/120Hz) cinematic hardware zoom driver for AI Compose LOCKED stage:
-        // Drives activeCamera.cameraControl.setZoomRatio directly via withFrameNanos without mutating any
-        // Compose State in CameraActiveScreen root — guarantees silky 60/120fps with 0 screen recompositions!
+        // v6.3.7 ZERO-RECOMPOSITION 120Hz VSync Silky Smooth Zoom In & Out Driver (Samsung A56 Prioritized):
+        // Works across ALL rear lenses (Ultrawide .5x, Primary 1x, Tele) in BOTH AI Framing LOCKED mode
+        // AND normal manual zoom (.5x / 1x / 2x / 3x / 5x taps & pinch). Uses collectLatest so rapid
+        // zoom taps or pinches interrupt smoothly mid-flight with zero stutter or recomposition!
         val currentHwZoomRef = remember { androidx.compose.runtime.mutableFloatStateOf(1.0f) }
+        val lastManualZoomEventMs = remember { androidx.compose.runtime.mutableLongStateOf(0L) }
         var isZoomingOutAfterAi by remember { mutableStateOf(false) }
+        LaunchedEffect(activeCamera, isFrontCamera, selectedLensRole) {
+            currentHwZoomRef.floatValue = 1.0f
+        }
         LaunchedEffect(aiFramingState.stage, aiFramingState.showBoxOverlay, aiFramingState.autoZoomEnabled, activeCamera, isFrontCamera, selectedLensRole) {
-            val camCtrl = activeCamera?.cameraControl
-            val maxHw = activeCamera?.cameraInfo?.zoomState?.value?.maxZoomRatio?.coerceAtLeast(1.0f) ?: 1.0f
-            val shouldHwZoom = aiFramingState.stage == AiFlowStage.LOCKED &&
+            val camCtrl = activeCamera?.cameraControl ?: return@LaunchedEffect
+            if (isFrontCamera) {
+                currentHwZoomRef.floatValue = 1.0f
+                isZoomingOutAfterAi = false
+                return@LaunchedEffect
+            }
+            val maxHw = activeCamera.cameraInfo.zoomState.value?.maxZoomRatio?.coerceAtLeast(1.0f) ?: 1.0f
+            val isAiLockedZoom = aiFramingState.stage == AiFlowStage.LOCKED &&
                 aiFramingState.showBoxOverlay &&
-                aiFramingState.autoZoomEnabled &&
-                !isFrontCamera &&
-                selectedLensRole == LensRole.PRIMARY &&
-                camCtrl != null
-            if (!shouldHwZoom) {
-                val startZ = currentHwZoomRef.floatValue
-                if (startZ > 1.01f && camCtrl != null) {
-                    // Unhurried iPhone-style 560ms VSync quartic ease-out zoom-out back to 1.0x (ZERO hard-cut blink!)
-                    isZoomingOutAfterAi = true
-                    val outDurationNs = 560_000_000L
+                aiFramingState.autoZoomEnabled
+
+            if (isAiLockedZoom) {
+                isZoomingOutAfterAi = false
+                viewModel.digitalZoomRatio.collectLatest { rawTarget ->
+                    val targetZ = rawTarget.coerceIn(1.0f, maxHw.coerceAtMost(8.0f))
+                    val startZ = currentHwZoomRef.floatValue.coerceIn(1.0f, maxHw)
+                    if (kotlin.math.abs(targetZ - startZ) < 0.01f) return@collectLatest
+                    val isInitialLockIn = startZ <= 1.02f && targetZ > 1.05f
+                    if (isInitialLockIn) {
+                        // Hold 1.0x for 1100ms while Phase 1 (620ms orb-to-crop bloom) + Phase 2 (480ms hold) play cleanly
+                        kotlinx.coroutines.delay(1100L)
+                    }
+                    // Smooth iPhone-style 120Hz VSync zoom-in/out: 680ms on initial AI lock, 380ms on focal switch (17mm/20mm/48mm/62mm)
+                    val durationNs = if (isInitialLockIn) 680_000_000L else 380_000_000L
+                    val startNs = withFrameNanos { it }
+                    while (true) {
+                        val nowNs = withFrameNanos { it }
+                        val t = ((nowNs - startNs).toFloat() / durationNs.toFloat()).coerceIn(0f, 1f)
+                        val eased = if (t < 0.35f) {
+                            val u = t / 0.35f
+                            0.28f * u * u * u
+                        } else {
+                            val u = (t - 0.35f) / 0.65f
+                            val inv = 1f - u
+                            0.28f + 0.72f * (1f - inv * inv * inv)
+                        }
+                        val z = (startZ + (targetZ - startZ) * eased).coerceIn(1.0f, maxHw)
+                        currentHwZoomRef.floatValue = z
+                        runCatching { camCtrl.setZoomRatio(z) }
+                        if (t >= 1f) break
+                    }
+                    currentHwZoomRef.floatValue = targetZ
+                    runCatching { camCtrl.setZoomRatio(targetZ) }
+                }
+            } else {
+                // Smooth AI zoom-out back to 1.0x when leaving LOCKED stage, then drive silky manual zoom transitions!
+                val startZAfterAi = currentHwZoomRef.floatValue
+                if (isZoomingOutAfterAi && startZAfterAi > 1.01f) {
+                    val outDurationNs = 520_000_000L
                     val startNs = withFrameNanos { it }
                     while (true) {
                         val nowNs = withFrameNanos { it }
                         val t = ((nowNs - startNs).toFloat() / outDurationNs.toFloat()).coerceIn(0f, 1f)
                         val inv = 1f - t
                         val eased = 1f - inv * inv * inv * inv
-                        val z = (startZ + (1.0f - startZ) * eased).coerceAtLeast(1.0f)
+                        val z = (startZAfterAi + (1.0f - startZAfterAi) * eased).coerceAtLeast(1.0f)
                         currentHwZoomRef.floatValue = z
                         runCatching { camCtrl.setZoomRatio(z) }
                         if (t >= 1f) break
@@ -3240,39 +3282,40 @@ fun CameraActiveScreen(
                     runCatching { camCtrl.setZoomRatio(1.0f) }
                     isZoomingOutAfterAi = false
                 } else {
-                    currentHwZoomRef.floatValue = 1.0f
                     isZoomingOutAfterAi = false
                 }
-                return@LaunchedEffect
-            }
-            isZoomingOutAfterAi = false
-            viewModel.digitalZoomRatio.collect { rawTarget ->
-                val targetZ = rawTarget.coerceIn(1.25f, maxHw.coerceAtMost(5.0f))
-                val startZ = currentHwZoomRef.floatValue.coerceIn(1.0f, maxHw)
-                if (kotlin.math.abs(targetZ - startZ) < 0.01f) return@collect
-                if (startZ <= 1.02f) {
-                    // Hold 1.0x for 1100ms while Phase 1 (620ms orb-to-crop bloom) + Phase 2 (480ms hold) play cleanly
-                    kotlinx.coroutines.delay(1100L)
-                }
-                // Unhurried iPhone-style 720ms optical-feel VSync zoom-in synced 1:1 with Phase 3 frame expand
-                val durationNs = 720_000_000L
-                val startNs = withFrameNanos { it }
-                while (true) {
-                    val nowNs = withFrameNanos { it }
-                    val t = ((nowNs - startNs).toFloat() / durationNs.toFloat()).coerceIn(0f, 1f)
-                    // iOS fluid S-curve (gentle start, long silky deceleration tail like iPhone Camera)
-                    val eased = if (t < 0.4f) {
-                        val u = t / 0.4f
-                        0.32f * u * u * u
-                    } else {
-                        val u = (t - 0.4f) / 0.6f
-                        val inv = 1f - u
-                        0.32f + 0.68f * (1f - inv * inv * inv)
+
+                // Manual Mode Smooth Zoom In & Out (tapping .5x/1x/2x/3x/5x glides smoothly at 120Hz;
+                // active finger pinch tracks 1:1 instantly with zero lag).
+                viewModel.digitalZoomRatio.collectLatest { rawTarget ->
+                    val targetZ = rawTarget.coerceIn(1.0f, maxHw.coerceAtMost(8.0f))
+                    val startZ = currentHwZoomRef.floatValue.coerceIn(1.0f, maxHw)
+                    val delta = kotlin.math.abs(targetZ - startZ)
+                    if (delta < 0.008f) return@collectLatest
+                    val nowMs = System.currentTimeMillis()
+                    val dtMs = nowMs - lastManualZoomEventMs.longValue
+                    lastManualZoomEventMs.longValue = nowMs
+                    // Rapid small updates (< 0.14x within 85ms) indicate continuous finger pinch -> track 1:1 immediately
+                    if (dtMs < 85L && delta < 0.14f) {
+                        currentHwZoomRef.floatValue = targetZ
+                        runCatching { camCtrl.setZoomRatio(targetZ) }
+                        return@collectLatest
                     }
-                    val z = (startZ + (targetZ - startZ) * eased).coerceIn(1.0f, maxHw)
-                    currentHwZoomRef.floatValue = z
-                    runCatching { camCtrl?.setZoomRatio(z) }
-                    if (t >= 1f) break
+                    // Discrete zoom button tap (1x -> 2x -> 3x -> 5x -> 1x or Ultrawide zoom) -> silky 340ms ease-out glide!
+                    val durationNs = 340_000_000L
+                    val startNs = withFrameNanos { it }
+                    while (true) {
+                        val nowNs = withFrameNanos { it }
+                        val t = ((nowNs - startNs).toFloat() / durationNs.toFloat()).coerceIn(0f, 1f)
+                        val inv = 1f - t
+                        val eased = 1f - inv * inv * inv
+                        val z = (startZ + (targetZ - startZ) * eased).coerceIn(1.0f, maxHw)
+                        currentHwZoomRef.floatValue = z
+                        runCatching { camCtrl.setZoomRatio(z) }
+                        if (t >= 1f) break
+                    }
+                    currentHwZoomRef.floatValue = targetZ
+                    runCatching { camCtrl.setZoomRatio(targetZ) }
                 }
             }
         }
@@ -3482,7 +3525,7 @@ fun CameraActiveScreen(
             // silences its tick haptic on ultra-wide/tele/front, where the
             // pinch used to buzz with no visible effect.
             zoomEnabled = !(showExpSlider || showTempSlider) &&
-                !isFrontCamera && selectedLensRole == LensRole.PRIMARY,
+                !isFrontCamera,
             tapToMeterEnabled = aiFramingState.stage != AiFlowStage.SELECT_SUBJECT &&
                 aiFramingState.stage != AiFlowStage.PICK_SUBJECT &&
                 aiFramingState.stage != AiFlowStage.ALIGN_CAMERA &&
@@ -3609,7 +3652,7 @@ fun CameraActiveScreen(
             vfHeight = vfHeight,
             aspectRatio = aspectRatio,
             showFocalLabel = aiFramingState.stage == AiFlowStage.IDLE && aiFramingState.successToast == null,
-            suppressZoomBox = isZoomingOutAfterAi || (aiFramingState.stage == AiFlowStage.LOCKED && aiFramingState.showBoxOverlay && aiFramingState.autoZoomEnabled),
+            suppressZoomBox = isZoomingOutAfterAi || (!isFrontCamera && (activeCamera?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 1f) > 1.05f) || (aiFramingState.stage == AiFlowStage.LOCKED && aiFramingState.showBoxOverlay && aiFramingState.autoZoomEnabled),
             gridAlpha = gridAlpha,
             parentWidth = totalWidth,
             parentHeight = totalHeight,
@@ -3855,7 +3898,8 @@ fun CameraActiveScreen(
                 }
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 subjectTracker.reset()
-                if (!isFrontCamera && selectedLensRole == LensRole.PRIMARY) {
+                if (!isFrontCamera) {
+                    if (currentHwZoomRef.floatValue > 1.01f) isZoomingOutAfterAi = true
                     runCatching { viewModel.setZoom(1.0f) }
                 }
                 if (aiFramingState.autoEvApplied != null) {
@@ -3923,13 +3967,13 @@ fun CameraActiveScreen(
                 val safeIdx = idx.coerceIn(0, cur.angles.lastIndex)
                 val updated = cur.copy(selectedAngleIndex = safeIdx)
                 aiFramingState = aiFramingState.copy(result = updated)
-                if (!isFrontCamera && selectedLensRole == LensRole.PRIMARY) {
-                    runCatching { viewModel.setZoom(updated.suggestedZoom.coerceIn(1.25f, 5f)) }
+                if (!isFrontCamera) {
+                    runCatching { viewModel.setZoom(updated.suggestedZoom.coerceIn(1.0f, 8f)) }
                 }
             },
             onUndoZoom = { prevZoom ->
-                if (!isFrontCamera && selectedLensRole == LensRole.PRIMARY) {
-                    runCatching { viewModel.setZoom(prevZoom.coerceIn(1f, 5f)) }
+                if (!isFrontCamera) {
+                    runCatching { viewModel.setZoom(prevZoom.coerceIn(1f, 8f)) }
                 }
             },
             onDismissBox = {
@@ -3992,8 +4036,8 @@ fun CameraActiveScreen(
             },
             onZoomInMore = {
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                if (!isFrontCamera && selectedLensRole == LensRole.PRIMARY) {
-                    val nextZoom = (viewModel.digitalZoomRatio.value + 0.5f).coerceIn(1f, 5f)
+                if (!isFrontCamera) {
+                    val nextZoom = (viewModel.digitalZoomRatio.value + 0.5f).coerceIn(1f, 8f)
                     runCatching { viewModel.setZoom(nextZoom) }
                 }
             },
@@ -4331,7 +4375,6 @@ fun CameraActiveScreen(
                     val maxHwZoom = hwCam?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 1.0f
                     val appliedHwZoom = desiredHwZoom.coerceIn(1.0f, maxHwZoom.coerceAtLeast(1.0f))
                     val useHardwareZoom = !isFrontCamera &&
-                        selectedLensRole == LensRole.PRIMARY &&
                         hwCam != null &&
                         desiredHwZoom > 1.06f &&
                         appliedHwZoom > 1.06f
@@ -4373,12 +4416,6 @@ fun CameraActiveScreen(
                                 // then lift the cover so the user sees ZERO unwanted zoom jump!
                                 if (wasAiActive && currentHwZoomRef.floatValue > 1.01f) {
                                     isZoomingOutAfterAi = true
-                                } else if (hwZoomed && !wasAiActive) {
-                                    runCatching { hwCam?.cameraControl?.setZoomRatio(1.0f) }
-                                    aiScope.launch {
-                                        kotlinx.coroutines.delay(110L)
-                                        manualZoomFreezeCover = null
-                                    }
                                 } else {
                                     manualZoomFreezeCover = null
                                 }
@@ -4395,7 +4432,7 @@ fun CameraActiveScreen(
                                 )
                                 if (wasAiActive) {
                                     subjectTracker.reset()
-                                    if (!isFrontCamera && selectedLensRole == LensRole.PRIMARY) {
+                                    if (!isFrontCamera) {
                                         runCatching { viewModel.setZoom(1.0f) }
                                     }
                                     if (kotlin.math.abs(aiFramingState.result?.suggestedEv ?: 0f) >= 0.2f) {
