@@ -4003,6 +4003,7 @@ fun CameraActiveScreen(
                 val cur = aiFramingState.result ?: return@AiViewfinderOverlay
                 val safeIdx = idx.coerceIn(0, cur.angles.lastIndex)
                 val updated = cur.copy(selectedAngleIndex = safeIdx)
+                OnDeviceMlTasteEngine.recordCompositionRuleSelection(aiContext, updated, updated.rule)
                 aiFramingState = aiFramingState.copy(result = updated)
                 if (!isFrontCamera) {
                     runCatching { viewModel.setZoom(updated.suggestedZoom.coerceIn(1.0f, 8f)) }

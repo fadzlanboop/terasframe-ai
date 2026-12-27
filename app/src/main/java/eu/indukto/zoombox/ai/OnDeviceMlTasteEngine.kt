@@ -44,7 +44,9 @@ object OnDeviceMlTasteEngine {
         val guidelineWins: MutableMap<String, Float> = mutableMapOf(),
         val guidelineTrials: MutableMap<String, Float> = mutableMapOf(),
         val emphasisWins: MutableMap<String, Float> = mutableMapOf(),
-        val lookWins: MutableMap<String, Float> = mutableMapOf()
+        val lookWins: MutableMap<String, Float> = mutableMapOf(),
+        val compositionWins: MutableMap<String, Float> = mutableMapOf(),
+        val compositionTrials: MutableMap<String, Float> = mutableMapOf()
     )
 
     data class VisualPrototype(
@@ -83,6 +85,14 @@ object OnDeviceMlTasteEngine {
     private val sceneMap = LinkedHashMap<String, SceneWeights>()
     private val posPrototypes = ArrayList<VisualPrototype>()
     private val negPrototypes = ArrayList<VisualPrototype>()
+
+    // v7.6.0: Online-learned lighting/color preference weights & indoor subject biases
+    private var learnedWColor = 0.32f
+    private var learnedWWarm = 0.28f
+    private var learnedWSparkle = 0.22f
+    private var learnedWContrast = 0.18f
+    private var learnedElectronicsBias = 0f
+    private var learnedCafeBias = 0f
 
     fun isEnabled(context: Context?): Boolean {
         if (context == null) return enabledFlag
@@ -145,7 +155,8 @@ object OnDeviceMlTasteEngine {
         actualEv: Float,
         emphasisMode: AiEmphasisMode,
         embedding: FloatArray? = null,
-        weight: Float = 1.0f
+        weight: Float = 1.0f,
+        lightProfile: HeroSubjectRanker.LightAestheticProfile? = HeroSubjectRanker.lastHeroLightProfile
     ) {
         if (context == null) return
         ensureLoaded(context)
@@ -158,6 +169,8 @@ object OnDeviceMlTasteEngine {
 
         updateSceneRegressionLocked(sw, zoomDelta, evDelta, weight)
         recordBanditOutcomeLocked(sw, result.guidelineType.name, emphasisMode.name, result.recommendedLookId, reward = weight)
+        recordCompositionOutcomeLocked(sw, result.rule.name, reward = weight)
+        updateAestheticAndSubjectWeightsLocked(result.subject, lightProfile, positive = true, weight = weight)
 
         totalSamples++
         if (embedding != null && embedding.size == EMBED_DIM) {
@@ -226,6 +239,42 @@ object OnDeviceMlTasteEngine {
         emitSnapshotLocked()
     }
 
+    /** Supervised update when user manually picks a composition angle (Center / Rule of Thirds / Low Sky / etc.). */
+    @Synchronized
+    fun recordCompositionRuleSelection(
+        context: Context?,
+        result: AiFramingResult?,
+        chosenRule: CompositionRule
+    ) {
+        if (context == null || result == null) return
+        ensureLoaded(context)
+        if (!enabledFlag) return
+        val sceneKey = deriveSceneKey(result.sceneCategory, result.suggestedEv, result.lightingNote, result.orientationSnapDeg)
+        val sw = sceneMap.getOrPut(sceneKey) { SceneWeights() }
+        recordCompositionOutcomeLocked(sw, chosenRule.name, reward = 1.4f)
+        sw.samples++
+        totalSamples++
+        manualCorrections++
+        persistLocked(context)
+        emitSnapshotLocked()
+    }
+
+    /** Returns the user's ML-learned lighting/color weights and indoor subject biases for HeroSubjectRanker. */
+    @Synchronized
+    fun getLearnedRankerWeights(context: Context?): HeroSubjectRanker.LearnedRankerWeights {
+        if (context == null) return HeroSubjectRanker.LearnedRankerWeights()
+        ensureLoaded(context)
+        if (!enabledFlag || totalSamples < 2) return HeroSubjectRanker.LearnedRankerWeights()
+        return HeroSubjectRanker.LearnedRankerWeights(
+            wColor = learnedWColor,
+            wWarm = learnedWWarm,
+            wSparkle = learnedWSparkle,
+            wContrast = learnedWContrast,
+            electronicsBias = learnedElectronicsBias,
+            cafeBias = learnedCafeBias
+        )
+    }
+
     /** Supervised update when user taps right-edge Person / AUTO / Background emphasis selector. */
     @Synchronized
     fun recordEmphasisSelection(
@@ -264,6 +313,8 @@ object OnDeviceMlTasteEngine {
         val sceneKey = deriveSceneKey(result.sceneCategory, result.suggestedEv, result.lightingNote, result.orientationSnapDeg)
         val sw = sceneMap.getOrPut(sceneKey) { SceneWeights() }
         recordBanditOutcomeLocked(sw, result.guidelineType.name, emphasisMode.name, result.recommendedLookId, reward = 1.35f)
+        recordCompositionOutcomeLocked(sw, result.rule.name, reward = 1.25f)
+        updateAestheticAndSubjectWeightsLocked(result.subject, HeroSubjectRanker.lastHeroLightProfile, positive = true, weight = 1.2f)
         sw.samples++
         totalSamples++
         manualCorrections++
@@ -332,6 +383,10 @@ object OnDeviceMlTasteEngine {
         val gKey = result.guidelineType.name
         sw.guidelineTrials[gKey] = (sw.guidelineTrials[gKey] ?: 0f) + 1.0f
         sw.guidelineWins[gKey] = max(0f, (sw.guidelineWins[gKey] ?: 0f) - 0.35f)
+        val cKey = result.rule.name
+        sw.compositionTrials[cKey] = (sw.compositionTrials[cKey] ?: 0f) + 1.0f
+        sw.compositionWins[cKey] = max(0f, (sw.compositionWins[cKey] ?: 0f) - 0.40f)
+        updateAestheticAndSubjectWeightsLocked(result.subject, HeroSubjectRanker.lastHeroLightProfile, positive = false, weight = 0.85f)
 
         if (embedding != null && embedding.size == EMBED_DIM) {
             addPrototypeLocked(
@@ -435,17 +490,30 @@ object OnDeviceMlTasteEngine {
             }
         }
 
+        // 4. Contextual Bandit CompositionRule preference (v7.6.0: promotes preferred angle per scene)
+        val preferredRule = if (sw != null && sw.samples >= 3) pickBestCompositionRuleLocked(sw) else null
+
         val adjustedEv = (result.suggestedEv + evShift).coerceIn(-1.5f, 1.5f)
-        val updatedSubjects = if (abs(zoomShift) >= 0.06f) {
-            result.subjects.mapIndexed { idx, subj ->
-                if (idx != result.selectedSubjectIndex) subj else subj.copy(
-                    angles = subj.angles.map { ang ->
-                        ang.copy(zoom = (ang.zoom + zoomShift).coerceIn(1.0f, 6.0f))
-                    }
-                )
+        val updatedSubjects = result.subjects.mapIndexed { idx, subj ->
+            if (idx != result.selectedSubjectIndex) {
+                subj
+            } else {
+                val zoomedAngles = if (abs(zoomShift) >= 0.06f) {
+                    subj.angles.map { ang -> ang.copy(zoom = (ang.zoom + zoomShift).coerceIn(1.0f, 6.0f)) }
+                } else {
+                    subj.angles
+                }
+                val orderedAngles = if (preferredRule != null && zoomedAngles.size > 1) {
+                    val matchIdx = zoomedAngles.indexOfFirst { it.rule == preferredRule }
+                    if (matchIdx > 0) {
+                        val reordered = ArrayList<AiAngleOption>(zoomedAngles.size)
+                        reordered.add(zoomedAngles[matchIdx])
+                        zoomedAngles.forEachIndexed { aIdx, a -> if (aIdx != matchIdx) reordered.add(a) }
+                        reordered
+                    } else zoomedAngles
+                } else zoomedAngles
+                subj.copy(angles = orderedAngles)
             }
-        } else {
-            result.subjects
         }
 
         return result.copy(
@@ -477,9 +545,23 @@ object OnDeviceMlTasteEngine {
         if (sceneKey != null) {
             sceneMap[sceneKey]?.let { sw ->
                 if (sw.samples >= 2) {
-                    parts.add(String.format(Locale.US, "scene(%s):z=%+.2f,ev=%+.2f", sceneKey, sw.zoomBias, sw.evBias))
+                    val bestComp = pickBestCompositionRuleLocked(sw)?.name
+                    val compPart = if (bestComp != null) ",comp=$bestComp" else ""
+                    parts.add(String.format(Locale.US, "scene(%s):z=%+.2f,ev=%+.2f%s", sceneKey, sw.zoomBias, sw.evBias, compPart))
                 }
             }
+        }
+        val topLight = listOf(
+            "vibrant" to learnedWColor,
+            "warm_glow" to learnedWWarm,
+            "sparkle" to learnedWSparkle,
+            "dramatic_contrast" to learnedWContrast
+        ).maxByOrNull { it.second }
+        if (topLight != null && topLight.second >= 0.30f) {
+            parts.add("light_taste=${topLight.first}")
+        }
+        if (abs(learnedElectronicsBias) >= 0.06f) {
+            parts.add(if (learnedElectronicsBias > 0f) "likes_styled_electronics" else "avoids_plain_electronics")
         }
         if (parts.isEmpty()) return ""
         return "ON_DEVICE_ML_TASTE(L${snap.level},n=$totalSamples,dino=${posPrototypes.size}): ${parts.joinToString(", ")}."
@@ -493,6 +575,12 @@ object OnDeviceMlTasteEngine {
         sceneMap.clear()
         posPrototypes.clear()
         negPrototypes.clear()
+        learnedWColor = 0.32f
+        learnedWWarm = 0.28f
+        learnedWSparkle = 0.22f
+        learnedWContrast = 0.18f
+        learnedElectronicsBias = 0f
+        learnedCafeBias = 0f
         runCatching {
             val f = File(context.applicationContext.filesDir, BRAIN_FILENAME)
             if (f.exists()) f.delete()
@@ -521,6 +609,64 @@ object OnDeviceMlTasteEngine {
         sw.emphasisWins[emphasisName] = (sw.emphasisWins[emphasisName] ?: 0f) + reward
         if (lookId.isNotBlank() && lookId != "normal") {
             sw.lookWins[lookId] = (sw.lookWins[lookId] ?: 0f) + reward
+        }
+    }
+
+    private fun recordCompositionOutcomeLocked(sw: SceneWeights, ruleName: String, reward: Float) {
+        sw.compositionTrials[ruleName] = (sw.compositionTrials[ruleName] ?: 0f) + 1f
+        sw.compositionWins[ruleName] = (sw.compositionWins[ruleName] ?: 0f) + reward
+    }
+
+    private fun pickBestCompositionRuleLocked(sw: SceneWeights): CompositionRule? {
+        val totalTrials = sw.compositionTrials.values.sum()
+        if (totalTrials < 3f) return null
+        var bestKey: String? = null
+        var bestUcb = -1f
+        var bestTrials = 0f
+        for ((k, trials) in sw.compositionTrials) {
+            if (trials < 1.5f) continue
+            val wins = sw.compositionWins[k] ?: 0f
+            val mean = wins / trials
+            val bonus = sqrt(0.35f * ln((totalTrials + 1f).toDouble()).toFloat() / trials)
+            val score = mean + bonus
+            if (score > bestUcb) {
+                bestUcb = score
+                bestKey = k
+                bestTrials = trials
+            }
+        }
+        if (bestKey == null || bestTrials < 2f) return null
+        return runCatching { CompositionRule.valueOf(bestKey) }.getOrNull()
+    }
+
+    private fun updateAestheticAndSubjectWeightsLocked(
+        subjectLabel: String,
+        lightProfile: HeroSubjectRanker.LightAestheticProfile?,
+        positive: Boolean,
+        weight: Float
+    ) {
+        val sign = if (positive) 1f else -1f
+        val step = (0.025f * weight).coerceIn(0.01f, 0.05f)
+        if (lightProfile != null) {
+            // Online normalized ridge step toward features present in accepted shots (away from dismissed ones)
+            val decay = 0.985f
+            learnedWColor = (learnedWColor * decay + sign * step * (lightProfile.colorVibrancy - 0.30f)).coerceIn(0.14f, 0.50f)
+            learnedWWarm = (learnedWWarm * decay + sign * step * (lightProfile.warmGlowRatio - 0.25f)).coerceIn(0.12f, 0.48f)
+            learnedWSparkle = (learnedWSparkle * decay + sign * step * (lightProfile.highlightSparkle - 0.20f)).coerceIn(0.08f, 0.40f)
+            learnedWContrast = (learnedWContrast * decay + sign * step * (lightProfile.directionalContrast - 0.30f)).coerceIn(0.08f, 0.36f)
+            val sum = learnedWColor + learnedWWarm + learnedWSparkle + learnedWContrast
+            if (sum > 0.01f) {
+                learnedWColor /= sum
+                learnedWWarm /= sum
+                learnedWSparkle /= sum
+                learnedWContrast /= sum
+            }
+        }
+        if (HeroSubjectRanker.isElectronicLabel(subjectLabel)) {
+            learnedElectronicsBias = (learnedElectronicsBias * 0.96f + sign * 0.045f * weight).coerceIn(-0.22f, 0.22f)
+        }
+        if (HeroSubjectRanker.isCafeLifestyleLabel(subjectLabel)) {
+            learnedCafeBias = (learnedCafeBias * 0.96f + sign * 0.035f * weight).coerceIn(-0.10f, 0.18f)
         }
     }
 
@@ -647,8 +793,18 @@ object OnDeviceMlTasteEngine {
                     readFloatMap(obj.optJSONObject("gTrials"), sw.guidelineTrials)
                     readFloatMap(obj.optJSONObject("eWins"), sw.emphasisWins)
                     readFloatMap(obj.optJSONObject("lWins"), sw.lookWins)
+                    readFloatMap(obj.optJSONObject("cWins"), sw.compositionWins)
+                    readFloatMap(obj.optJSONObject("cTrials"), sw.compositionTrials)
                     sceneMap[k] = sw
                 }
+            }
+            root.optJSONObject("aesWeights")?.let { aw ->
+                learnedWColor = aw.optDouble("wColor", 0.32).toFloat().coerceIn(0.14f, 0.50f)
+                learnedWWarm = aw.optDouble("wWarm", 0.28).toFloat().coerceIn(0.12f, 0.48f)
+                learnedWSparkle = aw.optDouble("wSparkle", 0.22).toFloat().coerceIn(0.08f, 0.40f)
+                learnedWContrast = aw.optDouble("wContrast", 0.18).toFloat().coerceIn(0.08f, 0.36f)
+                learnedElectronicsBias = aw.optDouble("elecBias", 0.0).toFloat().coerceIn(-0.22f, 0.22f)
+                learnedCafeBias = aw.optDouble("cafeBias", 0.0).toFloat().coerceIn(-0.10f, 0.18f)
             }
             readPrototypes(root.optJSONArray("posProtos"), posPrototypes, MAX_POS_PROTOTYPES)
             readPrototypes(root.optJSONArray("negProtos"), negPrototypes, MAX_NEG_PROTOTYPES)
@@ -659,7 +815,18 @@ object OnDeviceMlTasteEngine {
     private fun persistLocked(context: Context) {
         runCatching {
             val root = JSONObject().apply {
-                put("version", 700)
+                put("version", 760)
+                put(
+                    "aesWeights",
+                    JSONObject().apply {
+                        put("wColor", learnedWColor.toDouble())
+                        put("wWarm", learnedWWarm.toDouble())
+                        put("wSparkle", learnedWSparkle.toDouble())
+                        put("wContrast", learnedWContrast.toDouble())
+                        put("elecBias", learnedElectronicsBias.toDouble())
+                        put("cafeBias", learnedCafeBias.toDouble())
+                    }
+                )
                 put("totalSamples", totalSamples)
                 put("manualCorrections", manualCorrections)
                 val scenesObj = JSONObject()
@@ -674,6 +841,8 @@ object OnDeviceMlTasteEngine {
                             put("gTrials", writeFloatMap(sw.guidelineTrials))
                             put("eWins", writeFloatMap(sw.emphasisWins))
                             put("lWins", writeFloatMap(sw.lookWins))
+                            put("cWins", writeFloatMap(sw.compositionWins))
+                            put("cTrials", writeFloatMap(sw.compositionTrials))
                         }
                     )
                 }

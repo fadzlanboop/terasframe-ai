@@ -365,6 +365,7 @@ object VisionAdvisorClient {
         }
 
         val recentHero = HybridAiFusionHub.getFreshOnlinePrior()?.heroLabel
+        val learnedRankerWeights = OnDeviceMlTasteEngine.getLearnedRankerWeights(context)
         // Fast pre-rank pass (no heavy neural scorers yet) so neural reranking only runs on top 5
         val preRanked = filtered.map { det ->
             val isBoring = isBoringBackgroundSurface(det.label, det.box)
@@ -375,17 +376,20 @@ object VisionAdvisorClient {
             } else 0f
             val learnedBias = AiLearningMemory.getOfflineSubjectMultiplier(context, det.label, det.box, currentYaw, currentPitch)
             val sharpness = runCatching { HeroSubjectRanker.estimateBoxSharpness(aiBitmap, det.box) }.getOrDefault(0.5f)
+            val lightProf = runCatching { HeroSubjectRanker.estimateBoxLightAndAesthetic(aiBitmap, det.box) }.getOrNull()
             val baseScore = HeroSubjectRanker.scoreCandidate(
                 candidate = HeroSubjectRanker.HeroCandidate(
                     label = det.label,
                     box = det.box,
                     confidence = det.confidence,
                     isPerson = det.isPerson,
-                    focusSharpness = sharpness
+                    focusSharpness = sharpness,
+                    lightProfile = lightProf
                 ),
                 focusX = focusX,
                 focusY = focusY,
-                recentHeroLabel = recentHero
+                recentHeroLabel = recentHero,
+                learnedWeights = learnedRankerWeights
             )
             val boringPenalty = if (isBoring && tapBonus <= 0f) -1.80f else 0f
             Triple(det, sharpness, (tapBonus + boringPenalty + baseScore) * learnedBias)
@@ -441,6 +445,7 @@ object VisionAdvisorClient {
                     ((skySeg.architectureRatio + skySeg.vegetationRatio) * 0.25f).coerceIn(0f, 0.12f)
                 } else 0f
             } else 0f
+            val lightProf = runCatching { HeroSubjectRanker.estimateBoxLightAndAesthetic(aiBitmap, det.box) }.getOrNull()
             val v6HeroScore = HeroSubjectRanker.scoreCandidate(
                 candidate = HeroSubjectRanker.HeroCandidate(
                     label = det.label,
@@ -453,15 +458,22 @@ object VisionAdvisorClient {
                     depthPop = depthPop,
                     leadingLineBonus = leadingBonus,
                     semanticDistinctiveness = dinoDist,
-                    sceneOutdoorBonus = outdoorBonus
+                    sceneOutdoorBonus = outdoorBonus,
+                    lightProfile = lightProf
                 ),
                 focusX = focusX,
                 focusY = focusY,
-                recentHeroLabel = recentHero
+                recentHeroLabel = recentHero,
+                learnedWeights = learnedRankerWeights
             )
             val boringPenalty = if (isBoring && tapBonus <= 0f) -1.80f else 0f
             ((tapBonus + boringPenalty + v6HeroScore) * learnedBias)
         }.map { it.first }.take(4).mapIndexed { idx, det ->
+            if (idx == 0) {
+                HeroSubjectRanker.lastHeroLightProfile = runCatching {
+                    HeroSubjectRanker.estimateBoxLightAndAesthetic(aiBitmap, det.box)
+                }.getOrNull()
+            }
             // v6.2.0 MediaPipe Face (478pt) + Pose (33pt) Eye-Lock & Anti-Amputation Guard
             if (idx == 0 && det.isPerson) {
                 val prec = runCatching {
@@ -1341,9 +1353,9 @@ object VisionAdvisorClient {
         return "Pro photographer AI (z=${zStr}x,23mm,$orientTag,$intentTag,$lightTags,$pitchTag).$taste$focusTag$lookaheadTag$mlTag$motionTag$compareTag " +
             "Rules: " +
             "1)TAP_LABEL_STRICT & FULL_FRAME_HERO: If USER_TAP is given, name subjects[0] as the EXACT physical object directly under the tap point (e.g., tissue box, mug, flower) — NEVER substitute an adjacent jar/object!  Scan the ENTIRE frame (left third, center, right third, upper/lower)—NEVER lazily default to dead-center! Predict what caught the photographer's eye (gazebo/pendopo, house, roof, doorway, person, pet, vehicle, bench, flower, landmark, café, reflection) OVER empty gaps. NEVER slice a hero at the edge; frame cleanly on RULE_OF_THIRDS (0.33/0.67) or CENTER_DOMINANT (0.50,0.50). Never force Golden Ratio. " +
-            "2)TANGIBLE_HERO_ONLY (NO BORING SURFACES OR EMPTY SKY): NEVER pick flat foreground/background surfaces (bed/mattress/sheet, empty table, plain wall, floor, ceiling) as subjects[0] when ANY distinctive physical object (fan, figurine, lamp, flower, mug, art, electronics, pet, person, landmark) exists! NEVER pick plain sky/ordinary clouds when physical objects exist. Place horizon/treeline at y=0.35..0.52. " +
+            "2)CAFE_LIGHT_&_AESTHETIC_HERO (NO BORING UNLIT CLUTTER OR BARE FEET): Scan ALL 9 cells of the 3x3 grid equally—NEVER pick an object just because it sits in the center! Prioritize warm/directional lighting, glowing lamps, coffee, food, drinks, desserts, flowers, colorful accents, pets, full person with face, or landmarks. Electronics (speaker, laptop, camera, setup, lamp) ARE allowed ONLY when aesthetically styled, well-lit, or visually interesting; skip flat, dark, unlit matte electronics with zero light/story, tangled cables, power strips, plastic stools, bare feet/legs entering from edges, and flat walls/beds/floors! Place horizon/treeline at y=0.35..0.52. " +
             "3)MULTI_SUBJECT_DISTANT_&_LAYERS (PHOTOGRAPHER'S EYE): Return 3-4 distinct subjects in subjects[] whenever possible! NEVER fear distant or off-center landmarks (streetlamps/tiang lampu, distant trees, towers, roof eaves against bright sky — zoom 2.0-3.8x to frame them cleanly with sky/trees!). Include: subjects[0] = strongest 3-Layer Depth or Main Hero (Layer 1 Foreground e.g. roof/genteng/leaves + Layer 2 Midground e.g. trees/streetlamp + Layer 3 Background e.g. sky/clouds); subjects[1] (isHiddenGem=true, center >=14% away) = distant landmark or out-of-the-box silhouette/layer angle humans miss; subjects[2..3] = additional distant or layered objects. " +
-            "4)PRO_BRAIN_&_ANGLE_NUDGE: Even if the best subject is near center, nudge targetX/targetY slightly off-center (Rule-of-Thirds 0.38/0.62) for a cinematic angle unless strict symmetry is stronger. Zoom>=1.25x always (never 1.0x). angleTip: 1 crisp move naming depth layers/clutter removed. Return 2-3 varied angles per subject. " +
+            "4)ADAPTIVE_AESTHETIC_COMPOSITION: Scan all 9 cells equally to find the best hero, then place targetX/targetY ADAPTIVELY based on the scene aesthetic—do NOT force dead-center on every photo! Use center 3x3 cell (0.50,0.50 CENTER_DOMINANT) for clean indoor/café hero objects (coffee, food, drinks, products, symmetry); use HORIZON_LOW_SKY (y=0.58..0.67), RULE_OF_THIRDS (0.33/0.67), SILHOUETTE_BACKLIGHT, or NEGATIVE_SPACE when dramatic sky, orange sunset, sun, clouds, glowing light, or leading lines look far more cinematic off-center! Offer 2-3 varied angles per subject (e.g., adaptive hero + center or thirds alternative). Zoom>=1.25x always (never 1.0x). angleTip: 1 crisp move naming depth layers/light/clutter removed. " +
             "Reply ONLY minified JSON in $lang: " +
             """{"lightingNote":"tip","subjects":[{"name":"Name","isHiddenGem":false,"hiddenGemHook":"short hook","sceneCategory":"OBJECT|PORTRAIT|LANDSCAPE|TREE_ARCH|SKY|COMBINED","box":[t,l,b,r],"angleTip":"short move","zoomReason":"why mm","angles":[{"label":"Style 50mm","zoom":2.2,"rule":"CENTER_DOMINANT|RULE_OF_THIRDS|NEGATIVE_SPACE|HORIZON_LOW_SKY|NATURAL_FRAME|SYMMETRY_LEADING|PORTRAIT_EYE_LINE|TRIANGLE_PYRAMID|DIAGONAL_DYNAMIC|SILHOUETTE_BACKLIGHT|FLAT_LAY_OVERHEAD|LOW_ANGLE_HERO","targetX":0.50,"targetY":0.50,"box":[t,l,b,r],"composition":"Rule","tip":"short move"}]}]}""" +
             " Coords 0..1, zoom 1.25..3.8."
@@ -2188,6 +2200,12 @@ object VisionAdvisorClient {
      * freely reframes to the strongest Rule-of-Thirds composition around that subject, and returns
      * 1 crisp single-best frame with ideal zoom, angle, EV exposure, and filter suggestion.
      */
+    /**
+     * v7.4.0 Fast 100% Offline AI Director for Manual "Your Frame" Box (< 0.3s, ZERO Online REST wait):
+     * User already drew the exact target box, so we run ONLY fast local offline models
+     * (lighting/EV, NIMA quality, LUT recommendation, adaptive zoom, & strict box lock).
+     * Online + Offline Full Hybrid AI stays dedicated to Auto AI Scan & Manual Subject Tap.
+     */
     suspend fun analyzeManualBoxHybrid(
         bitmap: Bitmap?,
         drawnBox: AiNormalizedBox,
@@ -2198,78 +2216,59 @@ object VisionAdvisorClient {
         isIndonesian: Boolean = true,
         context: Context? = null,
         directorPreset: AiDirectorPreset = AiDirectorPreset.AUTO
-    ): AiFramingResult {
-        if (bitmap == null || bitmap.isRecycled || bitmap.width < 32 || bitmap.height < 32) {
-            return buildYourFrameResult(
-                bitmap = bitmap,
-                drawnBox = reframeToRuleOfThirds(drawnBox),
-                currentZoom = currentZoom,
-                anchorYaw = anchorYaw,
-                anchorPitch = anchorPitch,
-                orientationSnapDeg = orientationSnapDeg,
-                isIndonesian = isIndonesian
-            )
-        }
-        val boxHint = String.format(
-            Locale.US,
-            "MANUAL_USER_BOX=[left=%.2f, top=%.2f, right=%.2f, bottom=%.2f] -> User manually chose this subject. Reframe freely to the best Rule-of-Thirds composition around it, protect eyes/joints, and recommend ideal zoom, angle, EV exposure, and color look.",
-            drawnBox.left, drawnBox.top, drawnBox.right, drawnBox.bottom
-        )
-        val hybrid = analyzeFrame(
+    ): AiFramingResult = withContext(Dispatchers.Default) {
+        val safeBox = drawnBox.clamped()
+        val base = buildYourFrameResult(
             bitmap = bitmap,
-            currentZoom = currentZoom,
-            anchorYaw = anchorYaw,
-            anchorPitch = anchorPitch,
-            isIndonesian = isIndonesian,
-            learnedStyleHint = boxHint,
-            orientationSnapDeg = orientationSnapDeg,
-            intent = AiCompositionIntent.AUTO,
-            focusPointX = drawnBox.centerX,
-            focusPointY = drawnBox.centerY,
-            context = context,
-            directorPreset = directorPreset
-        ).getOrNull()
-
-        if (hybrid != null && hybrid.subjects.isNotEmpty()) {
-            val single = selectSingleBestFrame(hybrid, isIndonesian, AiEmphasisMode.AUTO, context)
-            val sub = single.subjects.first()
-            // v7.3.0 Strict Manual Box Anchor: prevent AI from drifting off the user's drawn object
-            // onto a large background item (e.g. white cabinet). Keep IoU check strict.
-            val interL = maxOf(drawnBox.left, sub.box.left)
-            val interT = maxOf(drawnBox.top, sub.box.top)
-            val interR = minOf(drawnBox.right, sub.box.right)
-            val interB = minOf(drawnBox.bottom, sub.box.bottom)
-            val interArea = (interR - interL).coerceAtLeast(0f) * (interB - interT).coerceAtLeast(0f)
-            val unionArea = (drawnBox.width * drawnBox.height + sub.box.width * sub.box.height - interArea).coerceAtLeast(1e-5f)
-            val iou = interArea / unionArea
-            val isGoodMatch = iou >= 0.35f && !sub.name.startsWith("Semua (", ignoreCase = true)
-            val anchoredBox = if (isGoodMatch) sub.box else drawnBox.clamped()
-            val anchoredName = if (isGoodMatch) sub.name else {
-                if (isIndonesian) "Subjek Pilihan" else "Selected Subject"
-            }
-            val anchoredAngles = sub.angles.map { ang ->
-                ang.copy(
-                    box = anchoredBox,
-                    zoom = ang.zoom.coerceIn(1.0f, 6.0f),
-                    targetX = 0.5f,
-                    targetY = 0.5f
-                )
-            }
-            return single.copy(
-                subjects = listOf(sub.copy(name = anchoredName, box = anchoredBox, angles = anchoredAngles)),
-                selectedSubjectIndex = 0,
-                selectedAngleIndex = 0
-            )
-        }
-
-        return buildYourFrameResult(
-            bitmap = bitmap,
-            drawnBox = reframeToRuleOfThirds(drawnBox),
+            drawnBox = safeBox,
             currentZoom = currentZoom,
             anchorYaw = anchorYaw,
             anchorPitch = anchorPitch,
             orientationSnapDeg = orientationSnapDeg,
             isIndonesian = isIndonesian
+        )
+        if (bitmap == null || bitmap.isRecycled || bitmap.width < 32 || bitmap.height < 32) {
+            return@withContext base
+        }
+        val nimaAes = if (context != null) {
+            runCatching { NimaAestheticScorer.scoreCrop(context, bitmap, safeBox) }.getOrNull()
+        } else null
+        val nimaTech = if (context != null) {
+            runCatching { NimaTechnicalScorer.scoreCrop(context, bitmap, safeBox) }.getOrNull()
+        } else null
+        val offScore = if (nimaAes != null && nimaTech != null) {
+            (((nimaAes + nimaTech) * 0.5f) * 10f).toInt().coerceIn(68, 98)
+        } else base.compositionScore
+
+        val lighting = runCatching { analyzeLightingAndGaps(bitmap) }.getOrNull()
+        val (lookId, lookName) = if (lighting != null) {
+            recommendFilmLook(SceneCategory.OBJECT, lighting, false)
+        } else base.recommendedLookId to base.recommendedLookName
+
+        val evAdj = if (lookId == "senja_iphone" && base.suggestedEv > -0.25f) -0.3f else base.suggestedEv
+        val singleSub = base.subjects.firstOrNull()?.let { s ->
+            s.copy(
+                box = safeBox,
+                angles = s.angles.take(1).map { ang ->
+                    ang.copy(box = safeBox, targetX = 0.5f, targetY = 0.5f)
+                }
+            )
+        }
+        val updatedSubjects = if (singleSub != null) listOf(singleSub) else base.subjects
+        val offlineResult = base.copy(
+            subjects = updatedSubjects,
+            selectedSubjectIndex = 0,
+            selectedAngleIndex = 0,
+            compositionScore = offScore,
+            recommendedLookId = lookId,
+            recommendedLookName = lookName,
+            suggestedEv = evAdj,
+            sourceMode = "OFFLINE"
+        )
+        OnDeviceMlTasteEngine.applyLearnedAdjustments(
+            context = context,
+            result = offlineResult,
+            sceneEmbedding = DINOv2SemanticEngine.getRecentSceneEmbedding()
         )
     }
 
