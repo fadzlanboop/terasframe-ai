@@ -2233,13 +2233,30 @@ object VisionAdvisorClient {
         if (hybrid != null && hybrid.subjects.isNotEmpty()) {
             val single = selectSingleBestFrame(hybrid, isIndonesian, AiEmphasisMode.AUTO, context)
             val sub = single.subjects.first()
-            val rotBox = reframeToRuleOfThirds(sub.box)
-            val rotAngles = sub.angles.map { ang ->
-                val targetZ = ang.zoom.coerceIn(1.0f, 6.0f)
-                ang.copy(box = rotBox, zoom = targetZ)
+            // v7.3.0 Strict Manual Box Anchor: prevent AI from drifting off the user's drawn object
+            // onto a large background item (e.g. white cabinet). Keep IoU check strict.
+            val interL = maxOf(drawnBox.left, sub.box.left)
+            val interT = maxOf(drawnBox.top, sub.box.top)
+            val interR = minOf(drawnBox.right, sub.box.right)
+            val interB = minOf(drawnBox.bottom, sub.box.bottom)
+            val interArea = (interR - interL).coerceAtLeast(0f) * (interB - interT).coerceAtLeast(0f)
+            val unionArea = (drawnBox.width * drawnBox.height + sub.box.width * sub.box.height - interArea).coerceAtLeast(1e-5f)
+            val iou = interArea / unionArea
+            val isGoodMatch = iou >= 0.35f && !sub.name.startsWith("Semua (", ignoreCase = true)
+            val anchoredBox = if (isGoodMatch) sub.box else drawnBox.clamped()
+            val anchoredName = if (isGoodMatch) sub.name else {
+                if (isIndonesian) "Subjek Pilihan" else "Selected Subject"
+            }
+            val anchoredAngles = sub.angles.map { ang ->
+                ang.copy(
+                    box = anchoredBox,
+                    zoom = ang.zoom.coerceIn(1.0f, 6.0f),
+                    targetX = 0.5f,
+                    targetY = 0.5f
+                )
             }
             return single.copy(
-                subjects = listOf(sub.copy(box = rotBox, angles = rotAngles)),
+                subjects = listOf(sub.copy(name = anchoredName, box = anchoredBox, angles = anchoredAngles)),
                 selectedSubjectIndex = 0,
                 selectedAngleIndex = 0
             )

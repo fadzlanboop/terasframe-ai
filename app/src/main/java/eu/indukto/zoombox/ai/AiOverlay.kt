@@ -2604,20 +2604,8 @@ fun AiViewfinderOverlay(
             }
         }
 
-        // v6.9.0 GudoCam 2-Stage AI Composition HUD (Stage 1: Align + Zoom Pill + Emphasis Slider;
-        // Stage 2: 4 Orange Composition Guidelines + Green Border Glow + 1-Sentence Summary Card)
-        if (result != null && (aiState.stage == AiFlowStage.ALIGN_CAMERA || aiState.stage == AiFlowStage.LOCKED)) {
-            GudoCamCompositionHud(
-                aiState = aiState,
-                result = result,
-                levelState = levelState,
-                alignDist = alignDist,
-                isLevel = isLevel,
-                isIndonesian = isIndonesian,
-                onEmphasisChange = onEmphasisChange,
-                onConfirmGudoZoom = onConfirmGudoZoom
-            )
-        }
+        // v7.3.0 Clean Classic Viewfinder: GudoCam orange lines, duplicate top pill,
+        // right-edge emphasis bar, green border glow & Summary card removed per user request.
     }
 }
 

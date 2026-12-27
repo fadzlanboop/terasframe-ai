@@ -3388,7 +3388,7 @@ fun CameraActiveScreen(
                 val tracked = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                     runCatching { subjectTracker.track(liveSnap, gyroDx, gyroDy) }.getOrNull()
                 }
-                if (tracked != null && tracked.confidence >= 0.84f) {
+                if (tracked != null && tracked.confidence >= 0.68f) {
                     val prevCx = aiFramingState.trackedCenterX ?: tracked.centerX
                     val prevCy = aiFramingState.trackedCenterY ?: tracked.centerY
                     val prevW = aiFramingState.trackedWidth ?: tracked.boxWidth
@@ -4165,7 +4165,8 @@ fun CameraActiveScreen(
                         isIndonesian = isId
                     )
                     if (snap != null) {
-                        runCatching { subjectTracker.initialize(snap, lensEnhancedManual.box) }
+                        // v7.3.0 Always initialize tracker on the actual drawnBox (user's chosen object)
+                        runCatching { subjectTracker.initialize(snap, drawnBox.clamped()) }
                     }
                     // v7.0.0 Record supervised manual box correction into On-Device ML Taste Engine
                     OnDeviceMlTasteEngine.recordManualBoxDrawn(
@@ -4191,10 +4192,10 @@ fun CameraActiveScreen(
                         error = null,
                         showBoxOverlay = true,
                         tappedPoint = null,
-                        trackedCenterX = lensEnhancedManual.box.centerX,
-                        trackedCenterY = lensEnhancedManual.box.centerY,
-                        trackedWidth = lensEnhancedManual.box.width,
-                        trackedHeight = lensEnhancedManual.box.height
+                        trackedCenterX = drawnBox.centerX,
+                        trackedCenterY = drawnBox.centerY,
+                        trackedWidth = drawnBox.width,
+                        trackedHeight = drawnBox.height
                     )
                 }
             }
