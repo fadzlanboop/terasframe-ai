@@ -682,9 +682,11 @@ class PreviewSessionManager(
         preferHighQuality: Boolean = false
     ) {
         val modes = characteristics.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: return
+        // v6.2.2 Organic Anti-Samsung-Oversharpen: prefer EDGE_MODE_OFF on still capture
+        // so Samsung Exynos ISP does not bake harsh edge halos onto foliage, skin, and ISO 600+ shots.
         val chosen = when {
-            preferHighQuality && modes.contains(CaptureRequest.EDGE_MODE_HIGH_QUALITY) ->
-                CaptureRequest.EDGE_MODE_HIGH_QUALITY
+            preferHighQuality && modes.contains(CaptureRequest.EDGE_MODE_OFF) ->
+                CaptureRequest.EDGE_MODE_OFF
             modes.contains(CaptureRequest.EDGE_MODE_FAST) ->
                 CaptureRequest.EDGE_MODE_FAST
             else -> return
@@ -706,9 +708,10 @@ class PreviewSessionManager(
         val modes = characteristics.get(
             CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES
         ) ?: return
+        // v6.2.2 Clean Deep-Fusion-style NR: avoid amplifying raw high-ISO noise on Samsung sensors
         val chosen = when {
-            modes.contains(CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL) ->
-                CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
+            modes.contains(CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY) ->
+                CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
             modes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) ->
                 CaptureRequest.NOISE_REDUCTION_MODE_FAST
             else -> return

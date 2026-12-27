@@ -1040,7 +1040,7 @@ fun AiViewfinderOverlay(
     // - Yellow Frame Box starts directly around the real detected subject (activeAngle.box)
     //   and glides 1:1 with real lens FOV via pure Game Gyro (anchored to result.anchorYaw/Pitch,
     //   NEVER reset by visual-tracker jitter so moving toward the target NEVER pushes the box away!).
-    // - Fixed '+' crosshair sits at the AI's desired composition spot (desiredX, desiredY).
+    // - Fixed '+' crosshair is permanently anchored at exact viewfinder center (0.5f, 0.5f).
     // - Works identically across all 4 orientations: Portrait 0°, Landscape +90°/-90°, and 180°.
     var boxScreenX = 0.5f
     var boxScreenY = 0.5f
@@ -1064,8 +1064,10 @@ fun AiViewfinderOverlay(
     var secCrosshairInsideBox = false
     if (aiState.stage == AiFlowStage.ALIGN_CAMERA && result != null) {
         val subBox = result.activeAngle.box
-        val desiredX = result.activeAngle.targetX.coerceIn(0.26f, 0.74f)
-        val desiredY = result.activeAngle.targetY.coerceIn(0.28f, 0.70f)
+        // Permanently anchor '+' crosshair at exact viewfinder center (0.5, 0.5)
+        // so user framing always aligns directly with CameraX optical zoom center.
+        val desiredX = 0.5f
+        val desiredY = 0.5f
         val rawSubX = subBox.centerX.coerceIn(0.08f, 0.92f)
         val rawSubY = subBox.centerY.coerceIn(0.08f, 0.92f)
 
@@ -2091,9 +2093,9 @@ fun AiViewfinderOverlay(
             val boxHFrac = (((baseH * 0.55f + liveH * 0.45f) * 1.02f)).coerceIn(0.14f, 0.36f)
             Box(modifier = Modifier.fillMaxSize()) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
-                    // Fixed AI composition target '+' crosshair (Rule of Thirds / Golden Ratio / Center)
-                    val tx = size.width * targetScreenX
-                    val ty = size.height * targetScreenY
+                    // Permanently centered '+' crosshair at exact viewfinder center (0.5, 0.5)
+                    val tx = size.width * 0.5f
+                    val ty = size.height * 0.5f
 
                     // Subtle 3x3 photographer reference grid in Stage 2
                     val gridCol = Color.White.copy(alpha = 0.14f)

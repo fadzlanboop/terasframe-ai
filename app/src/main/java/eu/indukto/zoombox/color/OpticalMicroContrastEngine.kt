@@ -18,10 +18,10 @@ import kotlin.math.abs
 object OpticalMicroContrastEngine {
 
     data class Config(
-        val fineTextureStrength: Float = 0.28f,
-        val midtoneClarityStrength: Float = 0.08f,
-        val noiseGateLuma: Int = 26,
-        val maxHaloDelta: Int = 18
+        val fineTextureStrength: Float = 0.11f,
+        val midtoneClarityStrength: Float = 0.03f,
+        val noiseGateLuma: Int = 32,
+        val maxHaloDelta: Int = 9
     )
 
     fun enhanceInPlace(

@@ -5,6 +5,10 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: write
 
@@ -13,8 +17,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout repository (shallow fast clone)
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
       - name: Read App Version from Gradle
         id: version
@@ -43,8 +49,21 @@ jobs:
             yes | "$SDKM" --licenses || true
           fi
 
-      - name: Setup Gradle
+      - name: Cache Android Build Cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.android/build-cache
+            ~/.kotlin
+          key: ${{ runner.os }}-android-cache-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/libs.versions.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-android-cache-
+
+      - name: Setup Gradle (Full Build & Dependency Cache)
         uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+          cache-cleanup: on-success
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
@@ -71,7 +90,7 @@ jobs:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || 'zoombox123' }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'upload' }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'zoombox123' }}
-        run: ./gradlew :app:assembleRelease --stacktrace
+        run: ./gradlew :app:assembleRelease --build-cache --parallel --no-daemon --stacktrace
 
       - name: Prepare Direct-Download APK Filename
         env:
@@ -82,12 +101,13 @@ jobs:
           cp "$APK_SRC" "TerasFrame-v${APP_VER}-b${GITHUB_RUN_NUMBER}.apk"
           ls -lh TerasFrame-*.apk
 
-      - name: Upload APK artifact
+      - name: Upload APK artifact (fast compression)
         uses: actions/upload-artifact@v4
         with:
           name: TerasFrame-Release-APK-v${{ steps.version.outputs.app_version }}-b${{ github.run_number }}
           path: TerasFrame-v${{ steps.version.outputs.app_version }}-b${{ github.run_number }}.apk
           retention-days: 14
+          compression-level: 1
 
       - name: Publish Public Direct-Download GitHub Release
         uses: softprops/action-gh-release@v2
