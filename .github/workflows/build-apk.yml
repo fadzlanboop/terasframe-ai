@@ -114,11 +114,7 @@ jobs:
           tag_name: v${{ steps.version.outputs.app_version }}-b${{ github.run_number }}
           name: TerasFrame v${{ steps.version.outputs.app_version }} (Build ${{ github.run_number }})
           make_latest: true
-          body: |
-            **TerasFrame v${{ steps.version.outputs.app_version }}** — Kamera Film Retro + AI Sutradara Fotografi (Android 10–16, Gratis, Tanpa Iklan).
-
-            **Direct Download (1-Klik):**
-            https://github.com/fadzlanboop/zoom-box-ai/releases/latest/download/TerasFrame-latest.apk
+          body_path: RELEASE_NOTES.md
           files: |
             TerasFrame-latest.apk
             TerasFrame-v${{ steps.version.outputs.app_version }}-b${{ github.run_number }}.apk

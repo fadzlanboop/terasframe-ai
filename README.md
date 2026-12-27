@@ -47,6 +47,28 @@
 
 ---
 
+## ⚠️ Disclaimer & Spesifikasi Perangkat (AI Lokal)
+
+> **Disclaimer Performa:** TerasFrame menjalankan hingga **20 model AI lokal (`.tflite`)** dan opsional **VLM multimodal offline (`InternVL3.5-2B`, 1,62 GB)** langsung di perangkat tanpa bergantung penuh pada server cloud. Kelancaran pratinjau 60 FPS, kecepatan *Auto-Frame*, suhu perangkat, dan penggunaan baterai sangat bergantung pada kelas **chipset (CPU/GPU/NPU)** serta kapasitas **RAM** ponsel Anda. Meski sudah dilengkapi *Thermal AI Governor* (otomatis meringankan beban saat suhu naik atau baterai rendah), ponsel kelas *entry-level* dapat mengalami penurunan FPS, jeda pemrosesan, atau gagal memuat model VLM 2B.
+
+### Spesifikasi Minimum (20 Model `.tflite` Lokal — Tanpa VLM 2B)
+- **Arsitektur & OS**: Android 10 (API 29)+, wajib **64-bit (`arm64-v8a`)** dengan dukungan **Camera2 API (`FULL` / `LEVEL_3`)**.
+- **Chipset / Prosesor**: Kelas menengah setara **Snapdragon 778G / 7s Gen 2**, **MediaTek Dimensity 7050 / 8050**, atau **Samsung Exynos 1380** ke atas.
+- **RAM**: Minimal **6 GB** (dengan sisa RAM bebas sekitar 2 GB saat kamera dibuka).
+- **Penyimpanan Kosong**: Minimal **1 GB** untuk instalasi aplikasi dan cache pemrosesan foto.
+
+### Spesifikasi Rekomendasi (60 FPS Mulus + 14-Crop NIMA + NAFNet + VLM `InternVL3.5-2B`)
+- **Arsitektur & OS**: Android 13–15+ (`arm64-v8a`) dengan akselerasi GPU **OpenGL ES 3.2 / Vulkan / LiteRT GPU Delegate**.
+- **Chipset / Prosesor**: Kelas menengah-atas hingga flagship, setara **Samsung Exynos 1580** (*perangkat acuan utama: Samsung Galaxy A56 5G*), **Snapdragon 7+ Gen 2 / 8 Gen 1** ke atas, **Dimensity 8200 / 9000** ke atas, atau **Google Tensor G3** ke atas.
+- **RAM**: **8 GB – 12 GB** (**12 GB sangat disarankan** bila mengunduh & menjalankan VLM offline `InternVL3.5-2B` agar bebas *out-of-memory* dan tetap responsif).
+- **Penyimpanan Kosong**: Minimal **3,5 GB** (untuk APK, file model `InternVL3.5-2B` ~1,62 GB, dan hasil foto RAW/DNG).
+
+### Catatan Tambahan
+- **Tanpa Unduh VLM 2B di HP RAM 6–8 GB**: Jika ponsel Anda berada di bawah spesifikasi rekomendasi, Anda tetap bisa menikmati seluruh **20 model `.tflite` ringan** + saran **Cloud AI gratis** saat online tanpa perlu mengunduh `InternVL3.5-2B`.
+- **Dukungan Multi-Lensa (`0.5x` Ultrawide / Telephoto)**: Bergantung pada kebijakan pabrikan HP dalam membuka akses kamera fisik melalui Android Camera2 API.
+
+---
+
 ## Cara Sinkronisasi Model & Build
 
 ### 1. Unduh 20 Model `.tflite` Lokal (Termux / Linux)

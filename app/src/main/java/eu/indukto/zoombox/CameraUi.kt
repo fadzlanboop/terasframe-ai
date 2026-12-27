@@ -118,6 +118,8 @@ import androidx.compose.material.icons.rounded.RateReview
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ButtonDefaults
@@ -5666,6 +5668,112 @@ fun CameraActiveScreen(
                     }
                 )
             }
+        }
+
+        // v8.4.0 Automatic GitHub Release Update Notifier (checks on every app open;
+        // dismissible with "Nanti Saja" and re-checks on next launch until updated).
+        var availableAppUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
+        LaunchedEffect(Unit) {
+            kotlinx.coroutines.delay(1_200L)
+            availableAppUpdate = AppUpdateChecker.checkForUpdate(BuildConfig.VERSION_NAME)
+        }
+        availableAppUpdate?.let { upd ->
+            AlertDialog(
+                onDismissRequest = { availableAppUpdate = null },
+                title = {
+                    Column {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Rounded.SystemUpdate,
+                                contentDescription = null,
+                                tint = Color(0xFFE07A3F),
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Pembaruan Tersedia",
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 18.sp
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "v${upd.currentVersion}  ->  v${upd.latestVersion}",
+                            color = Color(0xFFF3C69F),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                },
+                text = {
+                    Column(
+                        modifier = Modifier
+                            .heightIn(max = 260.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Yang baru di versi ini:",
+                            color = Color.White,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp
+                        )
+                        upd.changelogLines.forEach { item ->
+                            Row(verticalAlignment = Alignment.Top) {
+                                Text(
+                                    text = "• ",
+                                    color = Color(0xFFE07A3F),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = item,
+                                    color = Color(0xFFD1D5DB),
+                                    fontSize = 13.sp,
+                                    lineHeight = 18.sp
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        TextButton(
+                            onClick = {
+                                AppUpdateChecker.openUrlInBrowser(context, upd.directApkUrl)
+                                availableAppUpdate = null
+                            },
+                            contentPadding = PaddingValues(horizontal = 0.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = "Unduh langsung file APK (browser) ->",
+                                color = Color(0xFFF3C69F),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            AppUpdateChecker.openUrlInBrowser(context, upd.releasePageUrl)
+                            availableAppUpdate = null
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFFE07A3F),
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Text("Update di GitHub", fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { availableAppUpdate = null }) {
+                        Text("Nanti Saja", color = Color(0xFFD1D5DB))
+                    }
+                },
+                containerColor = Color(0xFF1E1E1E),
+                tonalElevation = 0.dp
+            )
         }
 
         // Delete confirmation dialog. Intercepted before the PhotoViewerOverlay
