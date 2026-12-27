@@ -373,11 +373,7 @@ object VisionAdvisorClient {
                 val dist = abs(det.box.centerX - focusX) + abs(det.box.centerY - focusY)
                 (if (inside) 2.2f else 0f) - dist * 1.4f
             } else 0f
-            val dinoTasteBias = if (dinoGrid != null && context != null) {
-                val candEmb = runCatching { DINOv2SemanticEngine.computePooledTasteEmbedding(dinoGrid, det.box) }.getOrNull()
-                OnDeviceMlTasteEngine.scoreCandidateEmbedding(context, candEmb)
-            } else 1.0f
-            val learnedBias = (AiLearningMemory.getOfflineSubjectMultiplier(context, det.label, det.box, currentYaw, currentPitch) * dinoTasteBias).coerceIn(0.20f, 1.50f)
+            val learnedBias = AiLearningMemory.getOfflineSubjectMultiplier(context, det.label, det.box, currentYaw, currentPitch)
             val sharpness = runCatching { HeroSubjectRanker.estimateBoxSharpness(aiBitmap, det.box) }.getOrDefault(0.5f)
             val baseScore = HeroSubjectRanker.scoreCandidate(
                 candidate = HeroSubjectRanker.HeroCandidate(
@@ -417,7 +413,11 @@ object VisionAdvisorClient {
                 val dist = abs(det.box.centerX - focusX) + abs(det.box.centerY - focusY)
                 (if (inside) 2.2f else 0f) - dist * 1.4f
             } else 0f
-            val learnedBias = AiLearningMemory.getOfflineSubjectMultiplier(context, det.label, det.box, currentYaw, currentPitch)
+            val dinoTasteBias = if (dinoGrid != null && context != null) {
+                val candEmb = runCatching { DINOv2SemanticEngine.computePooledTasteEmbedding(dinoGrid, det.box) }.getOrNull()
+                OnDeviceMlTasteEngine.scoreCandidateEmbedding(context, candEmb)
+            } else 1.0f
+            val learnedBias = (AiLearningMemory.getOfflineSubjectMultiplier(context, det.label, det.box, currentYaw, currentPitch) * dinoTasteBias).coerceIn(0.20f, 1.50f)
             val nimaAes = if (runNeuralSaliency && context != null) {
                 runCatching { NimaAestheticScorer.scoreCrop(context, aiBitmap, det.box) }.getOrNull()
             } else null
@@ -2327,7 +2327,13 @@ object VisionAdvisorClient {
             selectedAngleIndex = 0
         )
         val guideline = resolveGudoGuideline(collapsed)
-        val baseWithGudo = collapsed.copy(guidelineType = guideline)
+        // v7.2.0 Dusk/Twilight EV -0.3 safeguard when AI selects Senja i12 so pink-blue sky never washes out
+        val senjaEv = if (collapsed.recommendedLookId == "senja_iphone" && collapsed.suggestedEv > -0.25f) {
+            -0.3f
+        } else {
+            collapsed.suggestedEv
+        }
+        val baseWithGudo = collapsed.copy(guidelineType = guideline, suggestedEv = senjaEv)
         val mlAdjusted = OnDeviceMlTasteEngine.applyLearnedAdjustments(
             context = context,
             result = baseWithGudo,
@@ -2624,8 +2630,9 @@ object VisionAdvisorClient {
         lighting: SceneLightingProfile,
         hasNaturalFrameCue: Boolean
     ): Pair<String, String> = when {
+        lighting.isBlueHour -> "senja_iphone" to "Senja i12"
+        lighting.isLowLight && lighting.meanLuma >= 55f -> "senja_iphone" to "Senja i12"
         lighting.isLowLight -> "moody" to "Moody"
-        lighting.isBlueHour -> "vivid_cool_400" to "Vivid Cool 400"
         lighting.isGoldenHour -> "golden_200" to "Golden 200"
         lighting.isBacklit -> "sunlit_spill" to "Sunlit Spill"
         sceneCategory == SceneCategory.PORTRAIT -> "warm_portrait" to "Warm Portrait"
@@ -2673,10 +2680,12 @@ object VisionAdvisorClient {
         val isLushGreen = g > r + 7f && g > b + 9f && lighting.meanLuma in 72f..215f
         val isBrightCool = b > r + 10f && lighting.meanLuma > 130f
         return when {
+            lighting.isBlueHour -> "senja_iphone" to "Senja i12"
+            lighting.isLowLight && lighting.meanLuma >= 58f -> "senja_iphone" to "Senja i12"
             lighting.isLowLight -> "moody" to "Moody"
             lighting.isBacklit || (lighting.hasNaturalFrameGap && lighting.topLuma > 155f) -> "sunlit_spill" to "Sunlit Spill"
             lighting.isGoldenHour -> "golden_200" to "Golden 200"
-            lighting.isBlueHour || isBrightCool -> "vivid_cool_400" to "Vivid Cool 400"
+            isBrightCool -> "vivid_cool_400" to "Vivid Cool 400"
             isLushGreen -> "muted_meadow" to "Muted Meadow"
             abs(lighting.leftLuma - lighting.rightLuma) > 38f -> "street_mono_400" to "Street Mono 400"
             lighting.meanLuma > 150f -> "golden_200" to "Golden 200"

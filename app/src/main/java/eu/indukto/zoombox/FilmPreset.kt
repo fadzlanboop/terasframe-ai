@@ -309,6 +309,17 @@ enum class FilmPreset(
         highlightTintStrength = 0.10f,
         defaultFringing = 0.002f
     ),
+    SENJA_IPHONE(
+        "Senja i12",
+        "luts/senja_iphone.cube",
+        defaultGrainStrength = 0.03f,
+        defaultGrainChroma = 0.08f,
+        defaultFilmCurve = 0.08f,
+        defaultContrast = 1.02f,
+        defaultSaturation = 1.04f,
+        defaultVibrance = 0.14f,
+        defaultBloom = 0.06f
+    ),
     GOLDEN_200(
         "Golden 200",
         "luts/golden_200.cube",

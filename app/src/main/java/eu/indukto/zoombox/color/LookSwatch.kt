@@ -61,6 +61,7 @@ object LookSwatch {
         // chip reads as a deliberate preset on the picker bar instead of
         // visually disappearing into the dim chrome of the rest of the row.
         "normal" to 0xFFD6B98C.toInt(),
+        "senja_iphone" to 0xFFB888B0.toInt(),
         "iphone17_warm_gold" to 0xFFE6B86A.toInt(),
         "iphone17_amber" to 0xFFD48C46.toInt(),
         "iphone17_rich_contrast" to 0xFF8C6E54.toInt(),
@@ -88,6 +89,7 @@ object LookSwatch {
         "vivid_cool_400" to R.drawable.ic_camera_vivid_cool_400,
         "ccd_digicam" to R.drawable.ic_camera_ccd_digicam,
         "normal" to R.drawable.ic_camera_normal,
+        "senja_iphone" to R.drawable.ic_camera_golden_200,
         "iphone17_warm_gold" to R.drawable.ic_camera_golden_200,
         "iphone17_amber" to R.drawable.ic_camera_sunlit_spill,
         "iphone17_rich_contrast" to R.drawable.ic_camera_warm_portrait,
