@@ -54,3 +54,7 @@
 # Keep LiteRT / TensorFlow Lite JNI & Interpreter classes in minified release builds
 -keep class org.tensorflow.lite.** { *; }
 -dontwarn org.tensorflow.lite.**
+
+# Keep LiteRT-LM (On-Device SmolVLM2-500M) JNI & Kotlin API in minified release builds
+-keep class com.google.ai.edge.litertlm.** { *; }
+-dontwarn com.google.ai.edge.litertlm.**

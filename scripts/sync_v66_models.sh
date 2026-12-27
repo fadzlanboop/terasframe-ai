@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ASSETS="app/src/main/assets"
-TMP="$HOME/.cache/terasframe_v66_models"
+TMP="${TMPDIR:-$HOME/.cache}/terasframe_v66_models"
 mkdir -p "$ASSETS" "$TMP"
 
 echo "=== [1/3] Menghapus 3 model lama yang sudah diganti versi flagship ==="

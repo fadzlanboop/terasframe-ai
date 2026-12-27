@@ -12,9 +12,9 @@ android {
     applicationId = "eu.indukto.zoombox"
     minSdk = 29
     targetSdk = 36
-    val appVersionBase = "6.6.0"
+    val appVersionBase = "6.9.0"
     val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
-    versionCode = 60600 + ciRunNumber
+    versionCode = 60900 + ciRunNumber
     versionName = if (ciRunNumber > 0) "$appVersionBase-b$ciRunNumber" else appVersionBase
     ndk {
       // Drop x86/x86_64 PC-emulator binaries while keeping both 64-bit & 32-bit real Android phones
@@ -110,6 +110,7 @@ dependencies {
   implementation(libs.mlkit.vision.detection)
     implementation(libs.mlkit.face.detection)
   implementation(libs.litert)
+  implementation(libs.litertlm.android)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.junit)

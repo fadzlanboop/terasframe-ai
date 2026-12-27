@@ -1026,7 +1026,9 @@ fun AiViewfinderOverlay(
     onSwitchAlignSubject: (Int) -> Unit = {},
     onLockSubject: (Int) -> Unit = {},
     nativeFocalMm: Float = 24f,
-    onApplyEvNudge: (Float) -> Unit = {}
+    onApplyEvNudge: (Float) -> Unit = {},
+    onEmphasisChange: (AiEmphasisMode) -> Unit = {},
+    onConfirmGudoZoom: (Float) -> Unit = {}
 ) {
     val animatedRollState = animateFloatAsState(
         targetValue = levelState.rollDegrees,
@@ -2598,6 +2600,221 @@ fun AiViewfinderOverlay(
                     }
                 }
             }
+        }
+
+        // v6.9.0 GudoCam 2-Stage AI Composition HUD (Stage 1: Align + Zoom Pill + Emphasis Slider;
+        // Stage 2: 4 Orange Composition Guidelines + Green Border Glow + 1-Sentence Summary Card)
+        if (result != null && (aiState.stage == AiFlowStage.ALIGN_CAMERA || aiState.stage == AiFlowStage.LOCKED)) {
+            GudoCamCompositionHud(
+                aiState = aiState,
+                result = result,
+                alignDist = alignDist,
+                isLevel = isLevel,
+                isIndonesian = isIndonesian,
+                onEmphasisChange = onEmphasisChange,
+                onConfirmGudoZoom = onConfirmGudoZoom
+            )
+        }
+    }
+}
+
+@Composable
+private fun BoxScope.GudoCamCompositionHud(
+    aiState: AiFramingUiState,
+    result: AiFramingResult,
+    alignDist: Float,
+    isLevel: Boolean,
+    isIndonesian: Boolean,
+    onEmphasisChange: (AiEmphasisMode) -> Unit,
+    onConfirmGudoZoom: (Float) -> Unit
+) {
+    val isStage2 = aiState.gudoStage2ZoomConfirmed || aiState.stage == AiFlowStage.LOCKED
+    val isAlignedNow = alignDist <= 0.16f
+    val isFullyAligned = isAlignedNow && isLevel
+    val gudoOrange = Color(0xFFFF9F1C)
+    val gudoGreen = Color(0xFF2ED573)
+
+    // Stage 2: Glowing Orange Composition Guideline + Green Outer Border Glow when aligned
+    if (isStage2) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            val strokePx = 2.2.dp.toPx()
+            val glowPx = 6.dp.toPx()
+            val lineColor = if (isFullyAligned) gudoGreen.copy(alpha = 0.88f) else gudoOrange.copy(alpha = 0.88f)
+            val glowColor = if (isFullyAligned) gudoGreen.copy(alpha = 0.24f) else gudoOrange.copy(alpha = 0.22f)
+
+            fun drawGuideLine(start: Offset, end: Offset) {
+                drawLine(color = glowColor, start = start, end = end, strokeWidth = glowPx)
+                drawLine(color = lineColor, start = start, end = end, strokeWidth = strokePx)
+            }
+
+            when (result.guidelineType) {
+                GudoGuidelineType.CROSS -> {
+                    drawGuideLine(Offset(w * 0.5f, 0f), Offset(w * 0.5f, h))
+                    drawGuideLine(Offset(0f, h * 0.5f), Offset(w, h * 0.5f))
+                }
+                GudoGuidelineType.CENTER_VERTICAL -> {
+                    drawGuideLine(Offset(w * 0.5f, 0f), Offset(w * 0.5f, h))
+                }
+                GudoGuidelineType.ONE_THIRD_VERTICAL -> {
+                    val xFrac = if (result.box.centerX < 0.5f) 0.333f else 0.667f
+                    drawGuideLine(Offset(w * xFrac, 0f), Offset(w * xFrac, h))
+                }
+                GudoGuidelineType.RADIAL_LOWER_RIGHT -> {
+                    val fx = if (result.box.centerX < 0.45f) w * 0.333f else w * 0.667f
+                    val fy = h * 0.64f
+                    val focal = Offset(fx, fy)
+                    drawGuideLine(focal, Offset(0f, 0f))
+                    drawGuideLine(focal, Offset(w, 0f))
+                    drawGuideLine(focal, Offset(fx, 0f))
+                    drawGuideLine(focal, Offset(0f, fy))
+                    drawGuideLine(focal, Offset(w, fy))
+                    drawGuideLine(focal, Offset(0f, h))
+                    drawGuideLine(focal, Offset(w, h))
+                }
+            }
+
+            // Luminous Green Outer Border Glow when subject & phone level align
+            if (isFullyAligned) {
+                drawRect(
+                    color = gudoGreen.copy(alpha = 0.30f),
+                    style = Stroke(width = 10.dp.toPx())
+                )
+                drawRect(
+                    color = gudoGreen.copy(alpha = 0.85f),
+                    style = Stroke(width = 3.dp.toPx())
+                )
+            }
+        }
+    }
+
+    // Top Status Pill (Stage 1: Align -> Tap Zoom | Stage 2: Subject Aligned with Guideline!)
+    val topLabel = when {
+        isStage2 && isFullyAligned ->
+            if (isIndonesian) "Subjek sejajar garis panduan!" else "Subject aligned with guideline!"
+        isStage2 ->
+            if (isIndonesian) "Ikuti garis ${result.guidelineType.labelId} & sejajarkan HP"
+            else "Follow ${result.guidelineType.labelEn} & keep level"
+        isAlignedNow ->
+            if (isIndonesian) "Sejajar — Ketuk zoom saat siap" else "Aligned - Tap zoom when ready"
+        else ->
+            if (isIndonesian) "Sejajarkan titik hijau ke tengah" else "Align the green dot with the center"
+    }
+    Box(
+        modifier = Modifier
+            .align(Alignment.TopCenter)
+            .padding(top = 12.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .background(
+                if ((isStage2 && isFullyAligned) || (!isStage2 && isAlignedNow)) {
+                    gudoGreen.copy(alpha = 0.90f)
+                } else {
+                    Color(0xB8111317)
+                }
+            )
+            .padding(horizontal = 14.dp, vertical = 6.dp)
+    ) {
+        Text(
+            text = topLabel,
+            color = if ((isStage2 && isFullyAligned) || (!isStage2 && isAlignedNow)) Color(0xFF0A140D) else Color.White,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
+        )
+    }
+
+    // Right-Edge Vertical Emphasis Selector ("What to emphasize?": Person / AUTO / Background)
+    Column(
+        modifier = Modifier
+            .align(Alignment.CenterEnd)
+            .padding(end = 8.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(Color(0xA6121418))
+            .padding(horizontal = 4.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        AiEmphasisMode.entries.forEach { mode ->
+            val selected = aiState.emphasisMode == mode
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (selected) Color.White else Color.Transparent)
+                    .clickable { onEmphasisChange(mode) }
+                    .padding(horizontal = 7.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = if (isIndonesian) mode.labelId else mode.labelEn,
+                    color = if (selected) Color(0xFF101215) else Color.White.copy(alpha = 0.80f),
+                    fontSize = 9.5.sp,
+                    fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Medium,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+
+    // Stage 1: Tappable Glowing Green Zoom Confirmation Pill ("✓ 1.6x")
+    if (!isStage2) {
+        val zoomVal = result.suggestedZoom.coerceIn(1.0f, 6.0f)
+        val zoomText = String.format(java.util.Locale.US, "✓ %.1fx", zoomVal)
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 52.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(if (isAlignedNow) gudoGreen else Color(0xCC1E2622))
+                .border(1.2.dp, gudoGreen, RoundedCornerShape(20.dp))
+                .clickable { onConfirmGudoZoom(zoomVal) }
+                .padding(horizontal = 18.dp, vertical = 8.dp)
+        ) {
+            Text(
+                text = zoomText,
+                color = if (isAlignedNow) Color(0xFF0A140D) else Color.White,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.ExtraBold
+            )
+        }
+    }
+
+    // Stage 2: Bottom-Left Translucent "Summary" Card + "Main subject" Tag
+    if (isStage2 && result.gudoSummary.isNotBlank()) {
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(start = 10.dp, end = 64.dp, bottom = 50.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0xBA111317))
+                .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(14.dp))
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "Summary",
+                    color = gudoOrange,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+                Text(
+                    text = "• ${result.subject} (${if (isIndonesian) result.guidelineType.labelId else result.guidelineType.labelEn})",
+                    color = Color.White.copy(alpha = 0.85f),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
+            }
+            Spacer(modifier = Modifier.height(3.dp))
+            Text(
+                text = result.gudoSummary,
+                color = Color.White,
+                fontSize = 11.5.sp,
+                lineHeight = 15.sp,
+                maxLines = 2
+            )
         }
     }
 }

@@ -44,6 +44,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
@@ -55,6 +56,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -75,6 +77,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import eu.indukto.zoombox.ui.theme.FilmDarkColorScheme
 import eu.indukto.zoombox.ai.AutoFilterMode
+import eu.indukto.zoombox.ai.OfflineVlmDirectorEngine
 import eu.indukto.zoombox.ui.theme.UiStyle
 import eu.indukto.zoombox.zoom.AspectRatio
 import eu.indukto.zoombox.zoom.CaptureExtension
@@ -617,6 +620,106 @@ private fun SettingsContent(
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 viewModel.toggleNightHdrFusion()
                             }
+                        )
+                        CardDivider()
+                        val vlmState by OfflineVlmDirectorEngine.state.collectAsState()
+                        LaunchedEffect(Unit) {
+                            OfflineVlmDirectorEngine.refreshStatus(context)
+                        }
+                        ListItem(
+                            headlineContent = {
+                                Text(
+                                    text = if (isIndonesian) {
+                                        "AI Vision Asli Offline (SmolVLM2 · 346 MB)"
+                                    } else {
+                                        "Offline Vision AI Model (SmolVLM2 · 346 MB)"
+                                    },
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            },
+                            supportingContent = {
+                                Column {
+                                    val sub = when (val st = vlmState) {
+                                        is OfflineVlmDirectorEngine.VlmDownloadState.NotInstalled -> if (isIndonesian) {
+                                            "Unduh sekali untuk mengaktifkan otak Vision AI multimodal 100% offline."
+                                        } else {
+                                            "Download once to enable real multimodal Vision AI guidance 100% offline."
+                                        }
+                                        is OfflineVlmDirectorEngine.VlmDownloadState.Downloading -> if (isIndonesian) {
+                                            "Mengunduh ${(st.progress * 100).toInt()}% (${st.downloadedMb} / ${st.totalMb} MB)..."
+                                        } else {
+                                            "Downloading ${(st.progress * 100).toInt()}% (${st.downloadedMb} / ${st.totalMb} MB)..."
+                                        }
+                                        is OfflineVlmDirectorEngine.VlmDownloadState.Ready -> if (isIndonesian) {
+                                            "Aktif & siap offline (${st.sizeMb} MB tersimpan di HP)."
+                                        } else {
+                                            "Installed & ready offline (${st.sizeMb} MB on device)."
+                                        }
+                                        is OfflineVlmDirectorEngine.VlmDownloadState.Error -> if (isIndonesian) {
+                                            "Gagal: ${st.message}. Ketuk Unduh untuk melanjutkan."
+                                        } else {
+                                            "Failed: ${st.message}. Tap Download to resume."
+                                        }
+                                    }
+                                    Text(
+                                        text = sub,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    val st = vlmState
+                                    if (st is OfflineVlmDirectorEngine.VlmDownloadState.Downloading) {
+                                        Spacer(Modifier.height(6.dp))
+                                        LinearProgressIndicator(
+                                            progress = { st.progress },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                }
+                            },
+                            leadingContent = {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            },
+                            trailingContent = {
+                                when (vlmState) {
+                                    is OfflineVlmDirectorEngine.VlmDownloadState.NotInstalled,
+                                    is OfflineVlmDirectorEngine.VlmDownloadState.Error -> {
+                                        TextButton(
+                                            onClick = {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                OfflineVlmDirectorEngine.startDownload(context)
+                                            }
+                                        ) {
+                                            Text(if (isIndonesian) "Unduh" else "Download")
+                                        }
+                                    }
+                                    is OfflineVlmDirectorEngine.VlmDownloadState.Downloading -> {
+                                        TextButton(
+                                            onClick = {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                OfflineVlmDirectorEngine.cancelDownload(context)
+                                            }
+                                        ) {
+                                            Text(if (isIndonesian) "Batal" else "Cancel")
+                                        }
+                                    }
+                                    is OfflineVlmDirectorEngine.VlmDownloadState.Ready -> {
+                                        TextButton(
+                                            onClick = {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                OfflineVlmDirectorEngine.deleteModel(context)
+                                            }
+                                        ) {
+                                            Text(if (isIndonesian) "Hapus" else "Delete")
+                                        }
+                                    }
+                                }
+                            },
+                            colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
                         )
                     }
                 }

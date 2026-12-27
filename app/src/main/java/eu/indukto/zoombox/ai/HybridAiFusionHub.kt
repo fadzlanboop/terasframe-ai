@@ -15,7 +15,7 @@ import android.graphics.Bitmap
  */
 object HybridAiFusionHub {
 
-    private const val PRIOR_TTL_MS = 90_000L
+    private const val PRIOR_TTL_MS = 120_000L
 
     data class OfflineVisionBrief(
         val topSceneLabel: String?,
@@ -26,14 +26,21 @@ object HybridAiFusionHub {
         val nimaTechnical: Float?,
         val lightingMode: LowLightBacklightOptimizer.LightingMode = LowLightBacklightOptimizer.LightingMode.NORMAL,
         val lightingEvOffset: Float = 0f,
-        val promptBlock: String
+        val promptBlock: String,
+        val skyRatio: Float = 0f,
+        val isOutdoorSky: Boolean = false,
+        val vegetationRatio: Float = 0f,
+        val buildingRatio: Float = 0f
     )
 
     data class OnlineCalibrationPrior(
         val sceneCategory: SceneCategory,
         val heroLabel: String,
         val preferredZoom: Float,
-        val timestampMs: Long
+        val timestampMs: Long,
+        val recommendedLookId: String = "normal",
+        val recommendedLookName: String = "Standard",
+        val lightingNote: String = ""
     )
 
     @Volatile
@@ -73,6 +80,7 @@ object HybridAiFusionHub {
             val runNima = context != null && thermalTier != ThermalAiGovernor.Tier.HOT_OR_LOW_BATTERY
             val aes = if (runNima) runCatching { NimaAestheticScorer.scoreBitmap(context, bitmap) }.getOrNull() else null
             val tech = if (runNima) runCatching { NimaTechnicalScorer.scoreBitmap(context, bitmap) }.getOrNull() else null
+            val skySeg = if (runNima) runCatching { SkySceneSegmenter.analyzeScene(context, bitmap) }.getOrNull() else null
 
             val topSemantic = semantics.firstOrNull()
             val parts = ArrayList<String>(5)
@@ -90,6 +98,11 @@ object HybridAiFusionHub {
                 val aStr = aes?.let { "%.1f".format(it) } ?: "-"
                 val tStr = tech?.let { "%.1f".format(it) } ?: "-"
                 parts.add("NIMA_BASELINE: aesthetic=$aStr/10, technical=$tStr/10")
+            }
+            if (skySeg != null) {
+                parts.add(
+                    "FFNET_SKY_SCENE: sky=${(skySeg.skyRatio * 100).toInt()}%, veg=${(skySeg.vegetationRatio * 100).toInt()}%, bldg=${(skySeg.buildingRatio * 100).toInt()}%, outdoor=${skySeg.isOutdoorSkyDominant}"
+                )
             }
             val activePrior = getFreshOnlinePrior(nowMs)
             if (activePrior != null) {
@@ -109,7 +122,11 @@ object HybridAiFusionHub {
                 nimaTechnical = tech,
                 lightingMode = lightingOpt.mode,
                 lightingEvOffset = effectiveEv,
-                promptBlock = parts.joinToString(" | ")
+                promptBlock = parts.joinToString(" | "),
+                skyRatio = skySeg?.skyRatio ?: 0f,
+                isOutdoorSky = skySeg?.isOutdoorSkyDominant ?: false,
+                vegetationRatio = skySeg?.vegetationRatio ?: 0f,
+                buildingRatio = skySeg?.buildingRatio ?: 0f
             ).also {
                 cachedBrief = it
                 cachedBriefAtMs = nowMs
@@ -129,7 +146,10 @@ object HybridAiFusionHub {
             sceneCategory = result.sceneCategory,
             heroLabel = hero,
             preferredZoom = zoom,
-            timestampMs = nowMs
+            timestampMs = nowMs,
+            recommendedLookId = result.recommendedLookId,
+            recommendedLookName = result.recommendedLookName,
+            lightingNote = result.lightingNote
         )
     }
 
@@ -210,5 +230,62 @@ object HybridAiFusionHub {
             return prior.sceneCategory
         }
         return baseCategory
+    }
+
+    /**
+     * v6.7.1 Mutual Bidirectional Fusion (Online REST <-> 19-Model Offline + SmolVLM2):
+     * Snaps online boxes to local edges, blends composition score with NIMA, enriches lightingNote
+     * with SmolVLM2 / FFNet-40S context, and aligns exposure when Online omits EV.
+     */
+    fun fuseMutualRecommendation(
+        onlineResult: AiFramingResult,
+        offlineBrief: OfflineVisionBrief?,
+        vlmAdvice: OfflineVlmDirectorEngine.VlmDirectorAdvice?,
+        localBoxes: List<AiNormalizedBox>,
+        isIndonesian: Boolean
+    ): AiFramingResult {
+        val refinedSubjects = onlineResult.subjects.map { subj ->
+            subj.copy(
+                box = refineBoxWithLocalBoxes(subj.box, localBoxes),
+                angles = subj.angles.map { ang ->
+                    ang.copy(box = refineBoxWithLocalBoxes(ang.box, localBoxes))
+                }
+            )
+        }
+        val fusedEv = if (onlineResult.suggestedEv == 0f && offlineBrief != null && offlineBrief.lightingEvOffset != 0f) {
+            offlineBrief.lightingEvOffset
+        } else {
+            onlineResult.suggestedEv
+        }
+        val nimaComposite = if (offlineBrief?.nimaAesthetic != null && offlineBrief.nimaTechnical != null) {
+            (((offlineBrief.nimaAesthetic + offlineBrief.nimaTechnical) * 0.5f) * 10f).toInt().coerceIn(55, 98)
+        } else null
+        val fusedScore = if (nimaComposite != null) {
+            ((onlineResult.compositionScore * 0.70f) + (nimaComposite * 0.30f)).toInt().coerceIn(60, 99)
+        } else {
+            onlineResult.compositionScore
+        }
+        val fusedNote = when {
+            onlineResult.lightingNote.isNotBlank() && vlmAdvice != null && onlineResult.lightingNote.length < 75 ->
+                "${onlineResult.lightingNote} • ${vlmAdvice.coachingLine}"
+            onlineResult.lightingNote.isNotBlank() -> onlineResult.lightingNote
+            vlmAdvice != null -> vlmAdvice.coachingLine
+            offlineBrief != null && offlineBrief.isOutdoorSky ->
+                if (isIndonesian) "Langit outdoor terdeteksi (${(offlineBrief.skyRatio * 100).toInt()}%) — eksposur & warna langit dijaga."
+                else "Outdoor sky detected (${(offlineBrief.skyRatio * 100).toInt()}%) — sky exposure & color protected."
+            else -> onlineResult.lightingNote
+        }
+        val fusedSource = when {
+            vlmAdvice != null -> "AI+VLM"
+            localBoxes.isNotEmpty() || offlineBrief != null -> "AI+OFFLINE"
+            else -> onlineResult.sourceMode
+        }
+        return onlineResult.copy(
+            subjects = refinedSubjects,
+            suggestedEv = fusedEv,
+            compositionScore = fusedScore,
+            lightingNote = fusedNote,
+            sourceMode = fusedSource
+        )
     }
 }

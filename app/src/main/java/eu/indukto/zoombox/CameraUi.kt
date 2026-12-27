@@ -2618,6 +2618,7 @@ fun CameraActiveScreen(
     var activeCamera by remember { mutableStateOf<androidx.camera.core.Camera?>(null) }
     val coroutineScope = rememberCoroutineScope()
     var timerCountdown by remember { mutableStateOf(-1) }
+    val palmShutterCallbackRef = remember { mutableStateOf<(() -> Unit)?>(null) }
 
     // Probe OEM extension availability whenever the lens switches (or on first
     // entry). Extensions are per-logical-camera, so re-query on every rebinding.
@@ -3055,7 +3056,8 @@ fun CameraActiveScreen(
                                 referenceClone = activeReferenceClone,
                                 previousScoutBitmap = if (tapped == null) prevSnapPair?.first else null,
                                 previousScoutDeltaDeg = prevSnapPair?.second ?: 0f,
-                                motionIntent = motionIntentNow
+                                motionIntent = motionIntentNow,
+                                emphasisMode = aiFramingState.emphasisMode
                             )
                         } finally {
                             prevSnapPair?.first?.let { bmp -> runCatching { if (!bmp.isRecycled) bmp.recycle() } }
@@ -3105,8 +3107,10 @@ fun CameraActiveScreen(
                                         val newLabel = ang.label.replace(Regex("""\b\d{2,3}\s*mm\b""", RegexOption.IGNORE_CASE), "${mm}mm")
                                         ang.copy(box = finalBox, zoom = newZ, label = newLabel)
                                     }
-                                    val updatedSub = curSub.copy(box = finalBox, angles = updatedAngles)
-                                    val newSubs = framing.subjects.toMutableList().apply { this[selIdx] = updatedSub }
+                                    val rotTapBox = VisionAdvisorClient.reframeToRuleOfThirds(finalBox)
+                                    val rotTapAngles = updatedAngles.map { it.copy(box = rotTapBox) }
+                                    val updatedSub = curSub.copy(box = rotTapBox, angles = rotTapAngles)
+                                    val newSubs = listOf(updatedSub)
                                     framing.copy(
                                         subjects = newSubs,
                                         anchorYaw = snapYaw,
@@ -3167,7 +3171,15 @@ fun CameraActiveScreen(
                                 }
                                 // Cinematic AI Compose flow (reference video): stay at 1.0x while user aims at the
                                 // colored ring, then trigger the glowing crop-frame -> smooth full-viewfinder auto-zoom on LOCK!
-                                if (!isFrontCamera) {
+                                if (tapped != null) {
+                                    if (anchoredFraming.suggestedEv != 0f) {
+                                        runCatching { viewModel.setExposure(anchoredFraming.suggestedEv.coerceIn(-2.0f, 2.0f)) }
+                                    }
+                                    val tapZoom = anchoredFraming.activeAngle.zoom
+                                    if (!isFrontCamera && tapZoom > 1.04f) {
+                                        runCatching { viewModel.setZoom(tapZoom.coerceIn(1.0f, 6.0f)) }
+                                    }
+                                } else if (!isFrontCamera) {
                                     runCatching { viewModel.setZoom(1.0f) }
                                 }
                                 val lensEnhancedFraming = VisionAdvisorClient.computeSmartLensSuggestion(
@@ -3182,6 +3194,7 @@ fun CameraActiveScreen(
                                 aiFramingState = aiFramingState.copy(
                                     stage = AiFlowStage.ALIGN_CAMERA,
                                     result = lensEnhancedFraming,
+                                    gudoStage2ZoomConfirmed = false,
                                     trackedCenterX = if (isOpenScenicGyroOnly) null else anchoredFraming.box.centerX,
                                     trackedCenterY = if (isOpenScenicGyroOnly) null else anchoredFraming.box.centerY,
                                     trackedWidth = if (isOpenScenicGyroOnly) null else anchoredFraming.box.width,
@@ -3414,8 +3427,6 @@ fun CameraActiveScreen(
         // Live Ambient Auto-Filter Engine: automatically adapts film LUT to live lighting
         // (golden hour, low-light moody, backlit sunlit spill, cool daylight, lush foliage)
         // with 2-reading hysteresis so the preview smoothly crossfades without flickering.
-        val palmShutterCallbackRef = remember { mutableStateOf<(() -> Unit)?>(null) }
-
         LaunchedEffect(
             aiFramingState.autoFilterMode,
             aiFramingState.stage,
@@ -3936,7 +3947,8 @@ fun CameraActiveScreen(
                     trackedWidth = null,
                     trackedHeight = null,
                     autoShutterProgress = 0f,
-                    autoEvApplied = null
+                    autoEvApplied = null,
+                    gudoStage2ZoomConfirmed = false
                 )
             },
             onAlignedLock = {
@@ -4031,6 +4043,26 @@ fun CameraActiveScreen(
             onOpenInfo = {
                 aiFramingState = aiFramingState.copy(showInfoDialog = true)
             },
+            onEmphasisChange = { newMode ->
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                aiFramingState = aiFramingState.copy(
+                    emphasisMode = newMode,
+                    gudoStage2ZoomConfirmed = false
+                )
+                if (aiFramingState.stage == AiFlowStage.ALIGN_CAMERA || aiFramingState.stage == AiFlowStage.LOCKED) {
+                    runAiAnalyze(aiFramingState.tappedPoint)
+                }
+            },
+            onConfirmGudoZoom = { targetZoom ->
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                if (!isFrontCamera && targetZoom > 1.02f) {
+                    runCatching { viewModel.setZoom(targetZoom.coerceIn(1.0f, 6.0f)) }
+                }
+                if (aiFramingState.soundFxEnabled) {
+                    aiScope.launch { AiSoundFx.playTick() }
+                }
+                aiFramingState = aiFramingState.copy(gudoStage2ZoomConfirmed = true)
+            },
             onTapPickSubject = { normPt ->
                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                 runAiAnalyze(normPt)
@@ -4065,30 +4097,59 @@ fun CameraActiveScreen(
                 val snapPitch = levelState.pitchDegrees
                 val snapOrient = levelState.orientationSnapDeg
                 val snapRot = levelState.rotationMatrix
+                aiFramingState = aiFramingState.copy(
+                    stage = AiFlowStage.SCANNING,
+                    error = null,
+                    showBoxOverlay = true,
+                    trackedCenterX = drawnBox.centerX,
+                    trackedCenterY = drawnBox.centerY,
+                    trackedWidth = drawnBox.width,
+                    trackedHeight = drawnBox.height
+                )
                 aiScope.launch {
-                    val snap = snapshotProviderRef.value?.invoke()
-                    val customResult = VisionAdvisorClient.buildYourFrameResult(
+                    val snap = withContext(Dispatchers.Main) { snapshotProviderRef.value?.invoke() }
+                    val customResult = VisionAdvisorClient.analyzeManualBoxHybrid(
                         bitmap = snap,
                         drawnBox = drawnBox,
                         currentZoom = currentZoomNow,
                         anchorYaw = snapYaw,
                         anchorPitch = snapPitch,
                         orientationSnapDeg = snapOrient,
-                        isIndonesian = isId
+                        isIndonesian = isId,
+                        context = aiContext,
+                        directorPreset = aiFramingState.directorPreset
                     ).copy(anchorRotation = snapRot)
+                    val lensEnhancedManual = VisionAdvisorClient.computeSmartLensSuggestion(
+                        result = customResult,
+                        hasUltrawide = hardwareProfile.hasUltrawide,
+                        hasOpticalTele = hardwareProfile.hasOpticalTelephoto,
+                        activeLensRole = selectedLensRole,
+                        isIndonesian = isId
+                    )
                     if (snap != null) {
-                        runCatching { subjectTracker.initialize(snap, customResult.box) }
+                        runCatching { subjectTracker.initialize(snap, lensEnhancedManual.box) }
                     }
+                    // v6.8.0 Auto-apply AI-recommended exposure (EV) & zoom for manual box;
+                    // keep color filter look as a clickable suggestion pill in the overlay.
+                    if (lensEnhancedManual.suggestedEv != 0f) {
+                        runCatching { viewModel.setExposure(lensEnhancedManual.suggestedEv.coerceIn(-2.0f, 2.0f)) }
+                    }
+                    val recZoom = lensEnhancedManual.activeAngle.zoom
+                    if (!isFrontCamera && recZoom > 1.04f) {
+                        runCatching { viewModel.setZoom(recZoom.coerceIn(1.0f, 6.0f)) }
+                    }
+                    aiResultShownAtMs = System.currentTimeMillis()
+                    aiLockedInSession = false
                     aiFramingState = aiFramingState.copy(
                         stage = AiFlowStage.ALIGN_CAMERA,
-                        result = customResult,
+                        result = lensEnhancedManual,
                         error = null,
                         showBoxOverlay = true,
                         tappedPoint = null,
-                        trackedCenterX = customResult.box.centerX,
-                        trackedCenterY = customResult.box.centerY,
-                        trackedWidth = customResult.box.width,
-                        trackedHeight = customResult.box.height
+                        trackedCenterX = lensEnhancedManual.box.centerX,
+                        trackedCenterY = lensEnhancedManual.box.centerY,
+                        trackedWidth = lensEnhancedManual.box.width,
+                        trackedHeight = lensEnhancedManual.box.height
                     )
                 }
             }

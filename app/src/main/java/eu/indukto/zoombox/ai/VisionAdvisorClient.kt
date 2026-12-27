@@ -1755,7 +1755,8 @@ object VisionAdvisorClient {
         referenceClone: AiReferenceCloneStyle? = null,
         previousScoutBitmap: Bitmap? = null,
         previousScoutDeltaDeg: Float = 0f,
-        motionIntent: AiMotionIntent? = null
+        motionIntent: AiMotionIntent? = null,
+        emphasisMode: AiEmphasisMode = AiEmphasisMode.AUTO
     ): Result<AiFramingResult> = withContext(Dispatchers.IO) {
         runCatching {
             if (bitmap.isRecycled || bitmap.width < 16 || bitmap.height < 16) {
@@ -1782,6 +1783,12 @@ object VisionAdvisorClient {
                     AiDirectorPreset.PORTRAIT -> append("DIRECTOR_PRESET=PORTRAIT (upper-third eye line, clean headroom, flattering skin warmth). ")
                     AiDirectorPreset.AUTO -> {}
                 }
+                when (emphasisMode) {
+                    AiEmphasisMode.PERSON -> append("EMPHASIS=PERSON (tighter hero/portrait framing, zoom 1.5x-2.8x, emphasize subject). ")
+                    AiEmphasisMode.BACKGROUND -> append("EMPHASIS=BACKGROUND (wider environmental framing, zoom 1.0x-1.4x, showcase scenery & sky). ")
+                    AiEmphasisMode.AUTO -> {}
+                }
+                append("GUDOCAM_GUIDELINE: choose best alignment among Cross, Center Vertical, 1/3 Vertical, or Radial and give 1 short summary sentence. ")
                 if (scoutCandidate != null) {
                     val sb = scoutCandidate.box
                     append(
@@ -1842,20 +1849,32 @@ object VisionAdvisorClient {
             if (context != null) cachedAppContext = context.applicationContext
             val onlineStartMs = System.currentTimeMillis()
 
+            var localVlmAdvice: OfflineVlmDirectorEngine.VlmDirectorAdvice? = null
             val onlineResult = withTimeoutOrNull(GLOBAL_AI_DEADLINE_MS) {
-                val (publicUrl, detectedLocal) = coroutineScope {
+                val (publicUrl, detectedLocal, vlmLocal) = coroutineScope {
                     val uploadJob = async(Dispatchers.IO) { uploadTemporaryImageFast(jpegBytes) }
                     val mlJob = async(Dispatchers.Default) { detectLocalSubjectsHybrid(uprightBitmap, context, isIndonesian, uprightFocus?.first, uprightFocus?.second, anchorYaw, anchorPitch, runNeuralSaliency = true) }
-                    uploadJob.await() to mlJob.await()
+                    val vlmJob = async(Dispatchers.Default) {
+                        if (OfflineVlmDirectorEngine.isModelReady(context)) {
+                            withTimeoutOrNull(2_400L) {
+                                OfflineVlmDirectorEngine.describeAndDirectOffline(context, uprightBitmap, isIndonesian, null)
+                            }
+                        } else null
+                    }
+                    Triple(uploadJob.await(), mlJob.await(), vlmJob.await())
                 }
                 mlDetections = detectedLocal
+                localVlmAdvice = vlmLocal
                 if (publicUrl == null) return@withTimeoutOrNull null
 
-                // Tier 1 (Primary): /ai/chatgpt (gpt-4o-mini Vision, compact <1.5KB prompt + 768px + ML Kit hints)
+                val vlmCue = vlmLocal?.coachingLine?.takeIf { it.isNotBlank() }?.let { "LOCAL_VLM_SECOND_OPINION=[$it]" }.orEmpty()
+                val combinedOnlineCue = listOf(enrichedStyleHint, perspectiveCue, vlmCue).filter { it.isNotBlank() }.joinToString(" ")
+
+                // Tier 1 (Primary): /ai/chatgpt (gpt-4o-mini Vision, compact <1.5KB prompt + 768px + 19-Model Offline + SmolVLM2 hints)
                 val now = System.currentTimeMillis()
                 if (now >= primaryQuotaBlockedUntilMs) {
                     val primaryAi = runCatching {
-                        val encodedPrompt = URLEncoder.encode(buildFramingPrompt(currentZoom, isIndonesian, lighting, listOf(enrichedStyleHint, perspectiveCue).filter { it.isNotBlank() }.joinToString(" "), anchorPitch, orientationSnapDeg, intent, uprightFocus?.first, uprightFocus?.second, whiteBoxLocalArr, mlDetections, motionIntent, compareMode), "UTF-8")
+                        val encodedPrompt = URLEncoder.encode(buildFramingPrompt(currentZoom, isIndonesian, lighting, combinedOnlineCue, anchorPitch, orientationSnapDeg, intent, uprightFocus?.first, uprightFocus?.second, whiteBoxLocalArr, mlDetections, motionIntent, compareMode), "UTF-8")
                         val encodedImage = URLEncoder.encode(publicUrl, "UTF-8")
                         val url = "$XRINA_BASE/ai/chatgpt?text=$encodedPrompt&image=$encodedImage"
                         val body = httpGetString(url)
@@ -1913,8 +1932,9 @@ object VisionAdvisorClient {
 
                     // Only call 5-Model LLM ensemble if we still have plenty of time budget (< 4.5s elapsed)
                     if (System.currentTimeMillis() - startMs < 4_500L) {
+                        val fusedDesc = if (vlmLocal != null) "$desc | LocalVLM: ${vlmLocal.coachingLine}" else desc
                         val ensembleJson = AiEnsembleClient.directJsonFromDescription(
-                            sceneDescription = desc,
+                            sceneDescription = fusedDesc,
                             currentZoom = currentZoom,
                             isIndonesian = isIndonesian,
                             learnedStyleHint = learnedStyleHint
@@ -1965,23 +1985,16 @@ object VisionAdvisorClient {
             }
             if (onlineResult != null) {
                 val localBoxes = mlDetections.map { it.box }
-                val refinedSubjects = onlineResult.subjects.map { subj ->
-                    subj.copy(
-                        box = HybridAiFusionHub.refineBoxWithLocalBoxes(subj.box, localBoxes),
-                        angles = subj.angles.map { ang ->
-                            ang.copy(box = HybridAiFusionHub.refineBoxWithLocalBoxes(ang.box, localBoxes))
-                        }
-                    )
-                }
-                val fusedEv = if (onlineResult.suggestedEv == 0f && offlineBrief != null && offlineBrief.lightingEvOffset != 0f) {
-                    offlineBrief.lightingEvOffset
-                } else {
-                    onlineResult.suggestedEv
-                }
-                val fusedOnline = onlineResult.copy(subjects = refinedSubjects, suggestedEv = fusedEv)
+                var fusedOnline = HybridAiFusionHub.fuseMutualRecommendation(
+                    onlineResult = onlineResult,
+                    offlineBrief = offlineBrief,
+                    vlmAdvice = localVlmAdvice,
+                    localBoxes = localBoxes,
+                    isIndonesian = isIndonesian
+                )
                 HybridAiFusionHub.recordOnlineCalibration(fusedOnline)
-                val withGem = ensureHiddenGemAlternative(fusedOnline, uprightBitmap, lighting, isIndonesian, allowAppend = (focusPointX == null))
-                return@runCatching remapLookaheadToFullScreen(mapResultToScreenCoords(withGem, orientationSnapDeg), lookahead, lighting)
+                val singleBestOnline = selectSingleBestFrame(fusedOnline, isIndonesian, emphasisMode)
+                return@runCatching remapLookaheadToFullScreen(mapResultToScreenCoords(singleBestOnline, orientationSnapDeg), lookahead, lighting)
             }
 
             // Tier 3: Instant On-Device Pro Photographer Engine (YOLO11n 80-COCO + ML Kit + Geometry/Glare + 13-Crop)
@@ -2031,8 +2044,41 @@ object VisionAdvisorClient {
                 mlDetections = mlDetections,
                 geometry = geometry
             )
-            val offlineWithGem = ensureHiddenGemAlternative(offlineRes, uprightBitmap, lighting, isIndonesian, allowAppend = (focusPointX == null))
-            remapLookaheadToFullScreen(mapResultToScreenCoords(offlineWithGem, orientationSnapDeg), lookahead, lighting)
+            val offlineWithGem = selectSingleBestFrame(offlineRes, isIndonesian, emphasisMode)
+            val vlmAdvice = localVlmAdvice ?: if (OfflineVlmDirectorEngine.isModelReady(context)) {
+                OfflineVlmDirectorEngine.describeAndDirectOffline(
+                    context = context,
+                    bitmap = uprightBitmap,
+                    isIndonesian = isIndonesian,
+                    subjectHint = offlineNames.firstOrNull()
+                )
+            } else null
+            val onlinePrior = HybridAiFusionHub.getFreshOnlinePrior()
+            val inheritedLookId = if (offlineWithGem.recommendedLookId == "normal" && onlinePrior != null && onlinePrior.recommendedLookId != "normal") {
+                onlinePrior.recommendedLookId
+            } else offlineWithGem.recommendedLookId
+            val inheritedLookName = if (inheritedLookId != offlineWithGem.recommendedLookId && onlinePrior != null) {
+                onlinePrior.recommendedLookName
+            } else offlineWithGem.recommendedLookName
+            val finalOffline = when {
+                vlmAdvice != null -> offlineWithGem.copy(
+                    sourceMode = "AI-VLM",
+                    lightingNote = vlmAdvice.coachingLine,
+                    recommendedLookId = inheritedLookId,
+                    recommendedLookName = inheritedLookName
+                )
+                onlinePrior != null && offlineWithGem.lightingNote.isBlank() && onlinePrior.lightingNote.isNotBlank() -> offlineWithGem.copy(
+                    sourceMode = "AI+PRIOR",
+                    lightingNote = onlinePrior.lightingNote,
+                    recommendedLookId = inheritedLookId,
+                    recommendedLookName = inheritedLookName
+                )
+                else -> offlineWithGem.copy(
+                    recommendedLookId = inheritedLookId,
+                    recommendedLookName = inheritedLookName
+                )
+            }
+            remapLookaheadToFullScreen(mapResultToScreenCoords(finalOffline, orientationSnapDeg), lookahead, lighting)
             } finally {
                 if (uprightBitmap !== activeBitmap) {
                     runCatching { uprightBitmap.recycle() }
@@ -2086,6 +2132,201 @@ object VisionAdvisorClient {
             right = 1f - box.left
         ).clamped()
         else -> box
+    }
+
+    /**
+     * v6.7.3 Single-Best-Frame Selector (Gudocam-style clean single target):
+     * All 19 offline models + SmolVLM2 + Online REST still evaluate every candidate internally,
+     * then collapse output to the single #1 highest-scoring subject & primary frame so the user
+     * never sees two confusing overlapping frames on the viewfinder.
+     */
+    /**
+     * v6.8.0 Rule-of-Thirds Reframer for Manual Box & Manual Subject Tap:
+     * Pulls the target composition box smoothly toward the nearest Rule-of-Thirds power point
+     * around the user's chosen subject while keeping the box cleanly inside the frame.
+     */
+    fun reframeToRuleOfThirds(box: AiNormalizedBox): AiNormalizedBox {
+        val powerPoints = arrayOf(
+            0.333f to 0.333f,
+            0.667f to 0.333f,
+            0.333f to 0.667f,
+            0.667f to 0.667f
+        )
+        val cx = box.centerX
+        val cy = box.centerY
+        var bestPx = cx
+        var bestPy = cy
+        var bestDist = Float.MAX_VALUE
+        for ((px, py) in powerPoints) {
+            val d = kotlin.math.hypot((cx - px).toDouble(), (cy - py).toDouble()).toFloat()
+            if (d < bestDist) {
+                bestDist = d
+                bestPx = px
+                bestPy = py
+            }
+        }
+        // Blend 55% toward nearest Rule-of-Thirds power point so subject stays anchored & well-composed
+        val targetCx = (cx * 0.45f + bestPx * 0.55f).coerceIn(0.14f, 0.86f)
+        val targetCy = (cy * 0.45f + bestPy * 0.55f).coerceIn(0.14f, 0.86f)
+        val halfW = (box.width * 0.5f).coerceIn(0.08f, 0.44f)
+        val halfH = (box.height * 0.5f).coerceIn(0.08f, 0.44f)
+        return AiNormalizedBox(
+            top = (targetCy - halfH).coerceIn(0.04f, 0.96f - halfH * 2f),
+            left = (targetCx - halfW).coerceIn(0.04f, 0.96f - halfW * 2f),
+            bottom = (targetCy + halfH).coerceIn(0.04f + halfH * 2f, 0.96f),
+            right = (targetCx + halfW).coerceIn(0.04f + halfW * 2f, 0.96f)
+        ).clamped()
+    }
+
+    /**
+     * v6.8.0 Full Hybrid AI Director for Manual "Your Frame" Box:
+     * Runs all 19 offline models + SmolVLM2 + Online REST focused on the user's drawn box,
+     * freely reframes to the strongest Rule-of-Thirds composition around that subject, and returns
+     * 1 crisp single-best frame with ideal zoom, angle, EV exposure, and filter suggestion.
+     */
+    suspend fun analyzeManualBoxHybrid(
+        bitmap: Bitmap?,
+        drawnBox: AiNormalizedBox,
+        currentZoom: Float,
+        anchorYaw: Float,
+        anchorPitch: Float,
+        orientationSnapDeg: Int = 0,
+        isIndonesian: Boolean = true,
+        context: Context? = null,
+        directorPreset: AiDirectorPreset = AiDirectorPreset.AUTO
+    ): AiFramingResult {
+        if (bitmap == null || bitmap.isRecycled || bitmap.width < 32 || bitmap.height < 32) {
+            return buildYourFrameResult(
+                bitmap = bitmap,
+                drawnBox = reframeToRuleOfThirds(drawnBox),
+                currentZoom = currentZoom,
+                anchorYaw = anchorYaw,
+                anchorPitch = anchorPitch,
+                orientationSnapDeg = orientationSnapDeg,
+                isIndonesian = isIndonesian
+            )
+        }
+        val boxHint = String.format(
+            Locale.US,
+            "MANUAL_USER_BOX=[left=%.2f, top=%.2f, right=%.2f, bottom=%.2f] -> User manually chose this subject. Reframe freely to the best Rule-of-Thirds composition around it, protect eyes/joints, and recommend ideal zoom, angle, EV exposure, and color look.",
+            drawnBox.left, drawnBox.top, drawnBox.right, drawnBox.bottom
+        )
+        val hybrid = analyzeFrame(
+            bitmap = bitmap,
+            currentZoom = currentZoom,
+            anchorYaw = anchorYaw,
+            anchorPitch = anchorPitch,
+            isIndonesian = isIndonesian,
+            learnedStyleHint = boxHint,
+            orientationSnapDeg = orientationSnapDeg,
+            intent = AiCompositionIntent.AUTO,
+            focusPointX = drawnBox.centerX,
+            focusPointY = drawnBox.centerY,
+            context = context,
+            directorPreset = directorPreset
+        ).getOrNull()
+
+        if (hybrid != null && hybrid.subjects.isNotEmpty()) {
+            val single = selectSingleBestFrame(hybrid)
+            val sub = single.subjects.first()
+            val rotBox = reframeToRuleOfThirds(sub.box)
+            val rotAngles = sub.angles.map { ang ->
+                val targetZ = ang.zoom.coerceIn(1.0f, 6.0f)
+                ang.copy(box = rotBox, zoom = targetZ)
+            }
+            return single.copy(
+                subjects = listOf(sub.copy(box = rotBox, angles = rotAngles)),
+                selectedSubjectIndex = 0,
+                selectedAngleIndex = 0
+            )
+        }
+
+        return buildYourFrameResult(
+            bitmap = bitmap,
+            drawnBox = reframeToRuleOfThirds(drawnBox),
+            currentZoom = currentZoom,
+            anchorYaw = anchorYaw,
+            anchorPitch = anchorPitch,
+            orientationSnapDeg = orientationSnapDeg,
+            isIndonesian = isIndonesian
+        )
+    }
+
+    private fun resolveGudoGuideline(result: AiFramingResult): GudoGuidelineType {
+        val textCue = "${result.lightingNote} ${result.angleTip} ${result.tip} ${result.composition}".lowercase()
+        return when {
+            textCue.contains("radial") || result.rule in setOf(
+                CompositionRule.SYMMETRY_LEADING,
+                CompositionRule.DIAGONAL_DYNAMIC,
+                CompositionRule.LOW_ANGLE_HERO,
+                CompositionRule.NATURAL_FRAME
+            ) -> GudoGuidelineType.RADIAL_LOWER_RIGHT
+            textCue.contains("center vertical") || result.rule in setOf(
+                CompositionRule.CENTER_DOMINANT,
+                CompositionRule.SILHOUETTE_BACKLIGHT
+            ) -> GudoGuidelineType.CENTER_VERTICAL
+            textCue.contains("1/3") || textCue.contains("third") ||
+                kotlin.math.abs(result.box.centerX - 0.5f) >= 0.09f -> GudoGuidelineType.ONE_THIRD_VERTICAL
+            else -> GudoGuidelineType.CROSS
+        }
+    }
+
+    private fun resolveGudoSummary(
+        result: AiFramingResult,
+        guideline: GudoGuidelineType,
+        isIndonesian: Boolean
+    ): String {
+        val candidate = result.lightingNote.trim().ifBlank { result.angleTip.trim() }.ifBlank { result.tip.trim() }
+        if (candidate.length in 14..125) return candidate
+        val subjName = result.subject.ifBlank { if (isIndonesian) "subjek utama" else "main subject" }
+        return if (isIndonesian) {
+            when (guideline) {
+                GudoGuidelineType.CROSS -> "Rapatkan frame ke $subjName di titik silang tengah; jaga posisi HP sejajar."
+                GudoGuidelineType.CENTER_VERTICAL -> "Posisikan $subjName tepat pada garis vertikal tengah; jaga horizon lurus."
+                GudoGuidelineType.ONE_THIRD_VERTICAL -> "Sejajarkan $subjName pada garis vertikal 1/3 untuk ruang napas seimbang."
+                GudoGuidelineType.RADIAL_LOWER_RIGHT -> "Arahkan garis perspektif menuju $subjName di titik fokus radial."
+            }
+        } else {
+            when (guideline) {
+                GudoGuidelineType.CROSS -> "Tighten around $subjName near the center cross; hold the phone level."
+                GudoGuidelineType.CENTER_VERTICAL -> "Align $subjName along the center vertical axis; keep horizon level."
+                GudoGuidelineType.ONE_THIRD_VERTICAL -> "Place $subjName along the 1/3 vertical line for balanced breathing room."
+                GudoGuidelineType.RADIAL_LOWER_RIGHT -> "Guide leading lines toward $subjName at the radial focus point."
+            }
+        }
+    }
+
+    private fun selectSingleBestFrame(
+        result: AiFramingResult,
+        isIndonesian: Boolean = true,
+        emphasisMode: AiEmphasisMode = AiEmphasisMode.AUTO
+    ): AiFramingResult {
+        if (result.subjects.isEmpty()) return result
+        val idx = result.selectedSubjectIndex.coerceIn(0, result.subjects.lastIndex)
+        val bestSubj = result.subjects[idx]
+        val bestAngIdx = result.selectedAngleIndex.coerceIn(0, (bestSubj.angles.size - 1).coerceAtLeast(0))
+        val singleAngles = if (bestSubj.angles.isNotEmpty()) {
+            val baseAng = bestSubj.angles[bestAngIdx]
+            val adjZoom = when (emphasisMode) {
+                AiEmphasisMode.PERSON -> (baseAng.zoom * 1.18f).coerceIn(1.35f, 4.5f)
+                AiEmphasisMode.BACKGROUND -> (baseAng.zoom * 0.80f).coerceIn(1.0f, 1.45f)
+                AiEmphasisMode.AUTO -> baseAng.zoom
+            }
+            listOf(baseAng.copy(zoom = adjZoom))
+        } else {
+            bestSubj.angles
+        }
+        val collapsed = result.copy(
+            subjects = listOf(bestSubj.copy(angles = singleAngles)),
+            selectedSubjectIndex = 0,
+            selectedAngleIndex = 0
+        )
+        val guideline = resolveGudoGuideline(collapsed)
+        val summary = resolveGudoSummary(collapsed, guideline, isIndonesian)
+        return collapsed.copy(
+            guidelineType = guideline,
+            gudoSummary = summary
+        )
     }
 
     private fun mapResultToScreenCoords(result: AiFramingResult, snapDeg: Int): AiFramingResult {

@@ -101,6 +101,26 @@ enum class SceneCategory(val labelId: String, val labelEn: String) {
 /**
  * 10 Professional photography composition rules (GudoCam + Framed catalog) with dedicated guides.
  */
+
+/**
+ * v6.9.0 GudoCam-style 4 primary composition guideline overlays rendered in Stage 2.
+ */
+enum class GudoGuidelineType(val labelId: String, val labelEn: String) {
+    CROSS("Silang Tengah", "Cross"),
+    CENTER_VERTICAL("Vertikal Tengah", "Center Vertical"),
+    ONE_THIRD_VERTICAL("Vertikal 1/3", "1/3 Vertical"),
+    RADIAL_LOWER_RIGHT("Radial Fokus", "Radial")
+}
+
+/**
+ * v6.9.0 GudoCam-style right-edge emphasis selector ("What to emphasize?").
+ */
+enum class AiEmphasisMode(val labelId: String, val labelEn: String) {
+    PERSON("Subjek", "Person"),
+    AUTO("AUTO", "AUTO"),
+    BACKGROUND("Latar", "Background")
+}
+
 enum class CompositionRule(val labelId: String, val labelEn: String) {
     RULE_OF_THIRDS("Rule of Thirds", "Rule of Thirds"),
     GOLDEN_RATIO("Golden Ratio (Phi)", "Golden Ratio (Phi)"),
@@ -221,7 +241,9 @@ data class AiFramingResult(
     val compositionScore: Int = 88,
     val orientationSnapDeg: Int = 0,
     val suggestedLensRole: LensRole? = null,
-    val lensReason: String = ""
+    val lensReason: String = "",
+    val guidelineType: GudoGuidelineType = GudoGuidelineType.CROSS,
+    val gudoSummary: String = ""
 ) {
     val activeSubject: AiDetectedSubject
         get() = subjects.getOrElse(selectedSubjectIndex) { subjects.first() }
@@ -274,7 +296,9 @@ data class AiFramingUiState(
     val clutterRadarEnabled: Boolean = true,
     val clutterAlert: AiClutterAlert = AiClutterAlert(),
     val lightingCoach: AiLightingCoachTip = AiLightingCoachTip(),
-    val momentStatus: AiMomentStatus = AiMomentStatus()
+    val momentStatus: AiMomentStatus = AiMomentStatus(),
+    val emphasisMode: AiEmphasisMode = AiEmphasisMode.AUTO,
+    val gudoStage2ZoomConfirmed: Boolean = false
 ) {
     val autoFilterEnabled: Boolean get() = autoFilterMode != AutoFilterMode.OFF
     val isLoading: Boolean get() = stage == AiFlowStage.SCANNING
