@@ -36,6 +36,8 @@ object DINOv2SemanticEngine {
 
     @Volatile private var interpreter: Interpreter? = null
     @Volatile private var disabled = false
+    @Volatile private var lastGlobalEmbedding: FloatArray? = null
+    @Volatile private var lastEmbeddingAtMs: Long = 0L
 
     private var inputBuf: ByteBuffer? = null
     private var outputBuf: ByteBuffer? = null
@@ -108,7 +110,10 @@ object DINOv2SemanticEngine {
             val tokens = FloatArray(GRID_SIZE * GRID_SIZE * EMBED_DIM)
             outBuf.asFloatBuffer().get(tokens)
             AiTelemetryTracker.record("DINOv2-ViT-S14", (System.nanoTime() - t0) / 1_000_000f)
-            SemanticGrid(GRID_SIZE, EMBED_DIM, tokens)
+            val grid = SemanticGrid(GRID_SIZE, EMBED_DIM, tokens)
+            lastGlobalEmbedding = computePooledTasteEmbedding(grid, null)
+            lastEmbeddingAtMs = System.currentTimeMillis()
+            grid
         } catch (_: Throwable) {
             null
         } finally {
@@ -171,5 +176,55 @@ object DINOv2SemanticEngine {
         val cosSim = (dot / denom).coerceIn(-1f, 1f)
         // Typical object-vs-background cosine similarity is 0.25..0.85 -> map to [0..1]
         return ((1f - cosSim) / 0.75f).coerceIn(0f, 1f)
+    }
+
+    /**
+     * v7.0.0: Pools DINOv2 384-dim patch tokens (inside [box] or full frame if null)
+     * into a compact 64-dim L2-normalized visual taste embedding for [OnDeviceMlTasteEngine].
+     */
+    fun computePooledTasteEmbedding(grid: SemanticGrid, box: AiNormalizedBox? = null): FloatArray? {
+        val g = grid.gridSize
+        val d = grid.dim
+        val tokens = grid.tokens
+        if (g <= 0 || d != EMBED_DIM || tokens.size < g * g * d) return null
+
+        val x0 = if (box != null) (box.left * g).toInt().coerceIn(0, g - 1) else 0
+        val x1 = if (box != null) (box.right * g).toInt().coerceIn(x0, g - 1) else g - 1
+        val y0 = if (box != null) (box.top * g).toInt().coerceIn(0, g - 1) else 0
+        val y1 = if (box != null) (box.bottom * g).toInt().coerceIn(y0, g - 1) else g - 1
+
+        val outDim = 64
+        val block = d / outDim // 384 / 64 = 6
+        val pooled = FloatArray(outDim)
+        var count = 0
+        for (y in y0..y1) {
+            for (x in x0..x1) {
+                val base = (y * g + x) * d
+                for (o in 0 until outDim) {
+                    var sum = 0f
+                    val s = base + o * block
+                    for (b in 0 until block) sum += tokens[s + b]
+                    pooled[o] += sum / block
+                }
+                count++
+            }
+        }
+        if (count <= 0) return null
+        var normSq = 0f
+        for (o in 0 until outDim) {
+            pooled[o] /= count
+            normSq += pooled[o] * pooled[o]
+        }
+        val norm = sqrt(normSq)
+        if (norm <= 1e-6f) return null
+        for (o in 0 until outDim) pooled[o] /= norm
+        return pooled
+    }
+
+    /** Returns the most recent cached 64-dim scene embedding (within [maxAgeMs]) with zero extra inference. */
+    fun getRecentSceneEmbedding(maxAgeMs: Long = 90_000L): FloatArray? {
+        val emb = lastGlobalEmbedding ?: return null
+        if (System.currentTimeMillis() - lastEmbeddingAtMs > maxAgeMs) return null
+        return emb
     }
 }

@@ -1,0 +1,750 @@
+package eu.indukto.zoombox.ai
+
+import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.ln
+import kotlin.math.max
+import kotlin.math.sqrt
+
+/**
+ * TerasFrame v7.0.0 On-Device Self-Learning Machine Learning Engine.
+ *
+ * Runs 100% locally on-device (zero cloud training, < 0.1 ms per inference):
+ * 1. Contextual Online Ridge Regression per scene cluster (subject x lighting) for
+ *    personalized Zoom bias & Exposure (EV) bias.
+ * 2. Contextual Bandit (UCB-smoothed empirical rewards) for GudoCam Guidelines
+ *    (Cross / Center Vertical / 1/3 Vertical / Radial) and AiEmphasisMode.
+ * 3. DINOv2 Visual Taste Prototype Bank (up to 48 Positive + 24 Negative 64-dim
+ *    L2-normalized embeddings) for visual-similarity scoring and taste recall.
+ * 4. Supervised learning from manual user corrections (EV/zoom overrides, GudoCam
+ *    zoom confirmation, Emphasis switch, manual "Your Frame" boxes, filter taps).
+ */
+object OnDeviceMlTasteEngine {
+
+    private const val PREFS_NAME = "terasframe_ml_brain_prefs_v7"
+    private const val KEY_ENABLED = "ml_self_learning_enabled"
+    private const val BRAIN_FILENAME = "terasframe_ml_brain_v7.json"
+
+    private const val MAX_POS_PROTOTYPES = 48
+    private const val MAX_NEG_PROTOTYPES = 24
+    private const val EMBED_DIM = 64
+    private const val RIDGE_LAMBDA = 0.04f
+
+    data class SceneWeights(
+        var samples: Int = 0,
+        var zoomBias: Float = 0f,
+        var evBias: Float = 0f,
+        val guidelineWins: MutableMap<String, Float> = mutableMapOf(),
+        val guidelineTrials: MutableMap<String, Float> = mutableMapOf(),
+        val emphasisWins: MutableMap<String, Float> = mutableMapOf(),
+        val lookWins: MutableMap<String, Float> = mutableMapOf()
+    )
+
+    data class VisualPrototype(
+        val embedding: FloatArray,
+        val sceneKey: String,
+        val zoom: Float,
+        val ev: Float,
+        val guideline: String,
+        val emphasis: String,
+        val lookId: String,
+        val timestampMs: Long
+    )
+
+    data class MlBrainSnapshot(
+        val enabled: Boolean = true,
+        val totalSamples: Int = 0,
+        val manualCorrections: Int = 0,
+        val positivePrototypes: Int = 0,
+        val negativePrototypes: Int = 0,
+        val learnedScenes: Int = 0,
+        val level: Int = 1,
+        val levelProgress: Float = 0f,
+        val favoriteGuideline: GudoGuidelineType? = null,
+        val favoriteEmphasis: AiEmphasisMode? = null,
+        val avgZoomBias: Float = 0f,
+        val avgEvBias: Float = 0f
+    )
+
+    private val _snapshot = MutableStateFlow(MlBrainSnapshot())
+    val snapshot: StateFlow<MlBrainSnapshot> = _snapshot.asStateFlow()
+
+    @Volatile private var loaded = false
+    @Volatile private var enabledFlag = true
+    private var totalSamples = 0
+    private var manualCorrections = 0
+    private val sceneMap = LinkedHashMap<String, SceneWeights>()
+    private val posPrototypes = ArrayList<VisualPrototype>()
+    private val negPrototypes = ArrayList<VisualPrototype>()
+
+    fun isEnabled(context: Context?): Boolean {
+        if (context == null) return enabledFlag
+        ensureLoaded(context)
+        return enabledFlag
+    }
+
+    @Synchronized
+    fun setEnabled(context: Context, enabled: Boolean) {
+        ensureLoaded(context)
+        enabledFlag = enabled
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_ENABLED, enabled)
+                .apply()
+        }
+        emitSnapshotLocked()
+    }
+
+    @Synchronized
+    fun refreshSnapshot(context: Context) {
+        ensureLoaded(context)
+        emitSnapshotLocked()
+    }
+
+    fun deriveSceneKey(
+        category: SceneCategory,
+        suggestedEv: Float = 0f,
+        lightingNote: String = "",
+        orientationSnapDeg: Int = 0
+    ): String {
+        val subj = when (category) {
+            SceneCategory.PORTRAIT -> "person"
+            SceneCategory.LANDSCAPE, SceneCategory.SKY, SceneCategory.TREE_ARCH -> "scene"
+            else -> "object"
+        }
+        val low = lightingNote.lowercase(Locale.US)
+        val light = when {
+            low.contains("night") || low.contains("malam") || low.contains("gelap") ||
+                low.contains("low-light") || suggestedEv >= 0.45f -> "night"
+            low.contains("sky") || low.contains("langit") || low.contains("outdoor") ||
+                low.contains("terang") || suggestedEv <= -0.35f -> "bright"
+            else -> "indoor"
+        }
+        val orient = if (abs(orientationSnapDeg) == 90) "land" else "port"
+        return "${subj}_${light}_${orient}"
+    }
+
+    /**
+     * Online Stochastic Ridge Regression + Contextual Bandit + DINOv2 Positive Prototype update
+     * when the user accepts/locks/captures an AI-guided shot.
+     */
+    @Synchronized
+    fun recordShotAccepted(
+        context: Context?,
+        result: AiFramingResult,
+        actualZoom: Float,
+        actualEv: Float,
+        emphasisMode: AiEmphasisMode,
+        embedding: FloatArray? = null,
+        weight: Float = 1.0f
+    ) {
+        if (context == null) return
+        ensureLoaded(context)
+        if (!enabledFlag) return
+
+        val sceneKey = deriveSceneKey(result.sceneCategory, result.suggestedEv, result.lightingNote, result.orientationSnapDeg)
+        val sw = sceneMap.getOrPut(sceneKey) { SceneWeights() }
+        val zoomDelta = (actualZoom - result.suggestedZoom).coerceIn(-1.5f, 1.5f)
+        val evDelta = (actualEv - result.suggestedEv).coerceIn(-1.2f, 1.2f)
+
+        updateSceneRegressionLocked(sw, zoomDelta, evDelta, weight)
+        recordBanditOutcomeLocked(sw, result.guidelineType.name, emphasisMode.name, result.recommendedLookId, reward = weight)
+
+        totalSamples++
+        if (embedding != null && embedding.size == EMBED_DIM) {
+            addPrototypeLocked(
+                target = posPrototypes,
+                maxSize = MAX_POS_PROTOTYPES,
+                proto = VisualPrototype(
+                    embedding = embedding.copyOf(),
+                    sceneKey = sceneKey,
+                    zoom = actualZoom.coerceIn(1.0f, 6.0f),
+                    ev = actualEv.coerceIn(-2.0f, 2.0f),
+                    guideline = result.guidelineType.name,
+                    emphasis = emphasisMode.name,
+                    lookId = result.recommendedLookId,
+                    timestampMs = System.currentTimeMillis()
+                )
+            )
+        }
+        persistLocked(context)
+        emitSnapshotLocked()
+    }
+
+    /**
+     * Supervised Teacher Update when user manually adjusts Zoom/EV or confirms GudoCam Zoom pill.
+     */
+    @Synchronized
+    fun recordManualZoomOrEvCorrection(
+        context: Context?,
+        result: AiFramingResult?,
+        userZoom: Float?,
+        userEv: Float?,
+        emphasisMode: AiEmphasisMode,
+        embedding: FloatArray? = null
+    ) {
+        if (context == null || result == null) return
+        ensureLoaded(context)
+        if (!enabledFlag) return
+
+        val sceneKey = deriveSceneKey(result.sceneCategory, result.suggestedEv, result.lightingNote, result.orientationSnapDeg)
+        val sw = sceneMap.getOrPut(sceneKey) { SceneWeights() }
+        val zoomDelta = if (userZoom != null) (userZoom - result.suggestedZoom).coerceIn(-1.5f, 1.5f) else 0f
+        val evDelta = if (userEv != null) (userEv - result.suggestedEv).coerceIn(-1.2f, 1.2f) else 0f
+
+        updateSceneRegressionLocked(sw, zoomDelta, evDelta, weight = 1.45f)
+        recordBanditOutcomeLocked(sw, result.guidelineType.name, emphasisMode.name, result.recommendedLookId, reward = 1.2f)
+
+        totalSamples++
+        manualCorrections++
+        if (embedding != null && embedding.size == EMBED_DIM) {
+            addPrototypeLocked(
+                target = posPrototypes,
+                maxSize = MAX_POS_PROTOTYPES,
+                proto = VisualPrototype(
+                    embedding = embedding.copyOf(),
+                    sceneKey = sceneKey,
+                    zoom = (userZoom ?: result.suggestedZoom).coerceIn(1.0f, 6.0f),
+                    ev = (userEv ?: result.suggestedEv).coerceIn(-2.0f, 2.0f),
+                    guideline = result.guidelineType.name,
+                    emphasis = emphasisMode.name,
+                    lookId = result.recommendedLookId,
+                    timestampMs = System.currentTimeMillis()
+                )
+            )
+        }
+        persistLocked(context)
+        emitSnapshotLocked()
+    }
+
+    /** Supervised update when user taps right-edge Person / AUTO / Background emphasis selector. */
+    @Synchronized
+    fun recordEmphasisSelection(
+        context: Context?,
+        result: AiFramingResult?,
+        emphasisMode: AiEmphasisMode
+    ) {
+        if (context == null) return
+        ensureLoaded(context)
+        if (!enabledFlag) return
+        val sceneKey = if (result != null) {
+            deriveSceneKey(result.sceneCategory, result.suggestedEv, result.lightingNote, result.orientationSnapDeg)
+        } else {
+            "object_indoor"
+        }
+        val sw = sceneMap.getOrPut(sceneKey) { SceneWeights() }
+        sw.emphasisWins[emphasisMode.name] = (sw.emphasisWins[emphasisMode.name] ?: 0f) + 1.3f
+        sw.samples++
+        totalSamples++
+        manualCorrections++
+        persistLocked(context)
+        emitSnapshotLocked()
+    }
+
+    /** Supervised update when user draws a custom "Your Frame" manual box. */
+    @Synchronized
+    fun recordManualBoxDrawn(
+        context: Context?,
+        result: AiFramingResult,
+        emphasisMode: AiEmphasisMode,
+        embedding: FloatArray? = null
+    ) {
+        if (context == null) return
+        ensureLoaded(context)
+        if (!enabledFlag) return
+        val sceneKey = deriveSceneKey(result.sceneCategory, result.suggestedEv, result.lightingNote, result.orientationSnapDeg)
+        val sw = sceneMap.getOrPut(sceneKey) { SceneWeights() }
+        recordBanditOutcomeLocked(sw, result.guidelineType.name, emphasisMode.name, result.recommendedLookId, reward = 1.35f)
+        sw.samples++
+        totalSamples++
+        manualCorrections++
+        if (embedding != null && embedding.size == EMBED_DIM) {
+            addPrototypeLocked(
+                target = posPrototypes,
+                maxSize = MAX_POS_PROTOTYPES,
+                proto = VisualPrototype(
+                    embedding = embedding.copyOf(),
+                    sceneKey = sceneKey,
+                    zoom = result.suggestedZoom.coerceIn(1.0f, 6.0f),
+                    ev = result.suggestedEv.coerceIn(-2.0f, 2.0f),
+                    guideline = result.guidelineType.name,
+                    emphasis = emphasisMode.name,
+                    lookId = result.recommendedLookId,
+                    timestampMs = System.currentTimeMillis()
+                )
+            )
+        }
+        persistLocked(context)
+        emitSnapshotLocked()
+    }
+
+    /** Supervised feedback when user applies or undoes an AI-recommended color filter look. */
+    @Synchronized
+    fun recordFilterChoice(
+        context: Context?,
+        result: AiFramingResult?,
+        lookId: String,
+        accepted: Boolean
+    ) {
+        if (context == null || lookId.isBlank()) return
+        ensureLoaded(context)
+        if (!enabledFlag) return
+        val sceneKey = if (result != null) {
+            deriveSceneKey(result.sceneCategory, result.suggestedEv, result.lightingNote, result.orientationSnapDeg)
+        } else {
+            "object_indoor"
+        }
+        val sw = sceneMap.getOrPut(sceneKey) { SceneWeights() }
+        val prev = sw.lookWins[lookId] ?: 0f
+        sw.lookWins[lookId] = (prev + if (accepted) 1.2f else -0.8f).coerceIn(-5f, 30f)
+        if (accepted) {
+            totalSamples++
+            manualCorrections++
+        }
+        persistLocked(context)
+        emitSnapshotLocked()
+    }
+
+    /** Negative bandit & DINOv2 prototype feedback on quick dismiss (< 6s without locking). */
+    @Synchronized
+    fun recordDismissNegative(
+        context: Context?,
+        result: AiFramingResult,
+        shownDurationMs: Long,
+        didLockOrCapture: Boolean,
+        embedding: FloatArray? = null
+    ) {
+        if (context == null || didLockOrCapture || shownDurationMs > 6_500L) return
+        ensureLoaded(context)
+        if (!enabledFlag) return
+
+        val sceneKey = deriveSceneKey(result.sceneCategory, result.suggestedEv, result.lightingNote, result.orientationSnapDeg)
+        val sw = sceneMap.getOrPut(sceneKey) { SceneWeights() }
+        val gKey = result.guidelineType.name
+        sw.guidelineTrials[gKey] = (sw.guidelineTrials[gKey] ?: 0f) + 1.0f
+        sw.guidelineWins[gKey] = max(0f, (sw.guidelineWins[gKey] ?: 0f) - 0.35f)
+
+        if (embedding != null && embedding.size == EMBED_DIM) {
+            addPrototypeLocked(
+                target = negPrototypes,
+                maxSize = MAX_NEG_PROTOTYPES,
+                proto = VisualPrototype(
+                    embedding = embedding.copyOf(),
+                    sceneKey = sceneKey,
+                    zoom = result.suggestedZoom,
+                    ev = result.suggestedEv,
+                    guideline = gKey,
+                    emphasis = AiEmphasisMode.AUTO.name,
+                    lookId = result.recommendedLookId,
+                    timestampMs = System.currentTimeMillis()
+                )
+            )
+        }
+        persistLocked(context)
+        emitSnapshotLocked()
+    }
+
+    /**
+     * DINOv2 Visual Taste Multiplier [0.78..1.26] for offline candidate ranking.
+     * Boosts candidate boxes visually similar to user's favorite shots and dampens rejected ones.
+     */
+    @Synchronized
+    fun scoreCandidateEmbedding(context: Context?, candidateEmbedding: FloatArray?): Float {
+        if (context == null || candidateEmbedding == null || candidateEmbedding.size != EMBED_DIM) return 1.0f
+        ensureLoaded(context)
+        if (!enabledFlag || (posPrototypes.isEmpty() && negPrototypes.isEmpty())) return 1.0f
+
+        var bestPos = 0f
+        for (p in posPrototypes) {
+            val sim = cosineSim(candidateEmbedding, p.embedding)
+            if (sim > bestPos) bestPos = sim
+        }
+        var bestNeg = 0f
+        for (n in negPrototypes) {
+            val sim = cosineSim(candidateEmbedding, n.embedding)
+            if (sim > bestNeg) bestNeg = sim
+        }
+        val posBoost = if (bestPos > 0.62f) ((bestPos - 0.62f) * 0.68f).coerceIn(0f, 0.26f) else 0f
+        val negPenalty = if (bestNeg > 0.66f) ((bestNeg - 0.66f) * 0.65f).coerceIn(0f, 0.22f) else 0f
+        return (1.0f + posBoost - negPenalty).coerceIn(0.78f, 1.26f)
+    }
+
+    /**
+     * Applies learned per-scene Online Regression (zoom/EV bias), Contextual Bandit
+     * (GudoCam guideline preference), and DINOv2 nearest-taste prototype to an [AiFramingResult].
+     */
+    @Synchronized
+    fun applyLearnedAdjustments(
+        context: Context?,
+        result: AiFramingResult,
+        sceneEmbedding: FloatArray? = null
+    ): AiFramingResult {
+        if (context == null || result.subjects.isEmpty()) return result
+        ensureLoaded(context)
+        if (!enabledFlag || totalSamples < 2) return result
+
+        val sceneKey = deriveSceneKey(result.sceneCategory, result.suggestedEv, result.lightingNote, result.orientationSnapDeg)
+        val sw = sceneMap[sceneKey]
+
+        // 1. Contextual Online Regression bias (scaled smoothly by confidence)
+        var zoomShift = 0f
+        var evShift = 0f
+        if (sw != null && sw.samples >= 2) {
+            val conf = (sw.samples / 8f).coerceIn(0.25f, 1.0f)
+            zoomShift += sw.zoomBias * conf
+            evShift += sw.evBias * conf
+        }
+
+        // 2. DINOv2 Visual Taste Prototype recall (when current scene visually matches a saved shot)
+        var matchedProto: VisualPrototype? = null
+        var bestSim = 0f
+        if (sceneEmbedding != null && sceneEmbedding.size == EMBED_DIM && posPrototypes.isNotEmpty()) {
+            for (p in posPrototypes) {
+                val sim = cosineSim(sceneEmbedding, p.embedding)
+                if (sim > bestSim) {
+                    bestSim = sim
+                    matchedProto = p
+                }
+            }
+            if (matchedProto != null && bestSim >= 0.74f) {
+                val blend = ((bestSim - 0.74f) / 0.26f).coerceIn(0.15f, 0.45f)
+                zoomShift += (matchedProto.zoom - result.suggestedZoom) * blend * 0.5f
+                evShift += (matchedProto.ev - result.suggestedEv) * blend * 0.5f
+            }
+        }
+
+        // 3. Contextual Bandit GudoCam Guideline selection (only overrides if user has strong learned preference)
+        var learnedGuideline = result.guidelineType
+        if (sw != null && sw.samples >= 3) {
+            val bestBandit = pickBestGuidelineLocked(sw)
+            if (bestBandit != null) {
+                learnedGuideline = bestBandit
+            }
+        } else if (matchedProto != null && bestSim >= 0.82f) {
+            runCatching { GudoGuidelineType.valueOf(matchedProto.guideline) }.getOrNull()?.let {
+                learnedGuideline = it
+            }
+        }
+
+        val adjustedEv = (result.suggestedEv + evShift).coerceIn(-1.5f, 1.5f)
+        val updatedSubjects = if (abs(zoomShift) >= 0.06f) {
+            result.subjects.mapIndexed { idx, subj ->
+                if (idx != result.selectedSubjectIndex) subj else subj.copy(
+                    angles = subj.angles.map { ang ->
+                        ang.copy(zoom = (ang.zoom + zoomShift).coerceIn(1.0f, 6.0f))
+                    }
+                )
+            }
+        } else {
+            result.subjects
+        }
+
+        return result.copy(
+            subjects = updatedSubjects,
+            suggestedEv = adjustedEv,
+            guidelineType = learnedGuideline
+        )
+    }
+
+    /**
+     * Compact ML taste summary injected into Online REST & SmolVLM2 prompts.
+     */
+    @Synchronized
+    fun buildMlPromptHint(context: Context?, sceneKey: String? = null): String {
+        if (context == null) return ""
+        ensureLoaded(context)
+        if (!enabledFlag || totalSamples < 2) return ""
+
+        val snap = computeSnapshotLocked()
+        val parts = ArrayList<String>(4)
+        snap.favoriteGuideline?.let { parts.add("fav_guideline=${it.name}") }
+        snap.favoriteEmphasis?.let { parts.add("fav_emphasis=${it.name}") }
+        if (abs(snap.avgZoomBias) >= 0.08f) {
+            parts.add(String.format(Locale.US, "zoom_bias=%+.2fx", snap.avgZoomBias))
+        }
+        if (abs(snap.avgEvBias) >= 0.08f) {
+            parts.add(String.format(Locale.US, "ev_bias=%+.2fEV", snap.avgEvBias))
+        }
+        if (sceneKey != null) {
+            sceneMap[sceneKey]?.let { sw ->
+                if (sw.samples >= 2) {
+                    parts.add(String.format(Locale.US, "scene(%s):z=%+.2f,ev=%+.2f", sceneKey, sw.zoomBias, sw.evBias))
+                }
+            }
+        }
+        if (parts.isEmpty()) return ""
+        return "ON_DEVICE_ML_TASTE(L${snap.level},n=$totalSamples,dino=${posPrototypes.size}): ${parts.joinToString(", ")}."
+    }
+
+    @Synchronized
+    fun reset(context: Context) {
+        ensureLoaded(context)
+        totalSamples = 0
+        manualCorrections = 0
+        sceneMap.clear()
+        posPrototypes.clear()
+        negPrototypes.clear()
+        runCatching {
+            val f = File(context.applicationContext.filesDir, BRAIN_FILENAME)
+            if (f.exists()) f.delete()
+        }
+        emitSnapshotLocked()
+    }
+
+    private fun updateSceneRegressionLocked(sw: SceneWeights, zoomDelta: Float, evDelta: Float, weight: Float) {
+        sw.samples++
+        val lr = (0.24f / (1f + 0.08f * sw.samples)) * weight
+        // Online Ridge-Regularized Gradient Step: w <- (1 - lr * lambda) * w + lr * target
+        val decay = (1f - lr * RIDGE_LAMBDA).coerceIn(0.85f, 1.0f)
+        sw.zoomBias = (sw.zoomBias * decay + lr * zoomDelta).coerceIn(-0.85f, 1.20f)
+        sw.evBias = (sw.evBias * decay + lr * evDelta).coerceIn(-0.80f, 0.80f)
+    }
+
+    private fun recordBanditOutcomeLocked(
+        sw: SceneWeights,
+        guidelineName: String,
+        emphasisName: String,
+        lookId: String,
+        reward: Float
+    ) {
+        sw.guidelineTrials[guidelineName] = (sw.guidelineTrials[guidelineName] ?: 0f) + 1f
+        sw.guidelineWins[guidelineName] = (sw.guidelineWins[guidelineName] ?: 0f) + reward
+        sw.emphasisWins[emphasisName] = (sw.emphasisWins[emphasisName] ?: 0f) + reward
+        if (lookId.isNotBlank() && lookId != "normal") {
+            sw.lookWins[lookId] = (sw.lookWins[lookId] ?: 0f) + reward
+        }
+    }
+
+    private fun pickBestGuidelineLocked(sw: SceneWeights): GudoGuidelineType? {
+        val totalTrials = sw.guidelineTrials.values.sum()
+        if (totalTrials < 3f) return null
+        var bestKey: String? = null
+        var bestUcb = -1f
+        var bestTrials = 0f
+        for ((k, trials) in sw.guidelineTrials) {
+            if (trials < 1.5f) continue
+            val wins = sw.guidelineWins[k] ?: 0f
+            val mean = wins / trials
+            val bonus = sqrt(0.35f * ln((totalTrials + 1f).toDouble()).toFloat() / trials)
+            val score = mean + bonus
+            if (score > bestUcb) {
+                bestUcb = score
+                bestKey = k
+                bestTrials = trials
+            }
+        }
+        if (bestKey == null || bestTrials < 2f) return null
+        return runCatching { GudoGuidelineType.valueOf(bestKey) }.getOrNull()
+    }
+
+    private fun addPrototypeLocked(
+        target: ArrayList<VisualPrototype>,
+        maxSize: Int,
+        proto: VisualPrototype
+    ) {
+        // Deduplicate near-identical prototypes (cosine > 0.96) by replacing with newer preference
+        val dupIdx = target.indexOfFirst { cosineSim(it.embedding, proto.embedding) > 0.96f }
+        if (dupIdx >= 0) {
+            target[dupIdx] = proto
+            return
+        }
+        target.add(proto)
+        while (target.size > maxSize) {
+            target.removeAt(0)
+        }
+    }
+
+    private fun cosineSim(a: FloatArray, b: FloatArray): Float {
+        if (a.size != b.size || a.isEmpty()) return 0f
+        var dot = 0f
+        for (i in a.indices) dot += a[i] * b[i]
+        return dot.coerceIn(-1f, 1f)
+    }
+
+    private fun computeSnapshotLocked(): MlBrainSnapshot {
+        val xp = totalSamples + manualCorrections + posPrototypes.size
+        val (lvl, prog) = when {
+            xp < 8 -> 1 to (xp / 8f)
+            xp < 24 -> 2 to ((xp - 8) / 16f)
+            xp < 56 -> 3 to ((xp - 24) / 32f)
+            xp < 110 -> 4 to ((xp - 56) / 54f)
+            else -> 5 to 1f
+        }
+        val gTotals = HashMap<String, Float>()
+        val eTotals = HashMap<String, Float>()
+        var zSum = 0f
+        var eSum = 0f
+        var wSum = 0
+        for (sw in sceneMap.values) {
+            zSum += sw.zoomBias * sw.samples
+            eSum += sw.evBias * sw.samples
+            wSum += sw.samples
+            for ((k, v) in sw.guidelineWins) gTotals[k] = (gTotals[k] ?: 0f) + v
+            for ((k, v) in sw.emphasisWins) eTotals[k] = (eTotals[k] ?: 0f) + v
+        }
+        val favG = gTotals.maxByOrNull { it.value }?.takeIf { it.value >= 1.5f }?.key
+            ?.let { runCatching { GudoGuidelineType.valueOf(it) }.getOrNull() }
+        val favE = eTotals.maxByOrNull { it.value }?.takeIf { it.value >= 1.5f }?.key
+            ?.let { runCatching { AiEmphasisMode.valueOf(it) }.getOrNull() }
+
+        return MlBrainSnapshot(
+            enabled = enabledFlag,
+            totalSamples = totalSamples,
+            manualCorrections = manualCorrections,
+            positivePrototypes = posPrototypes.size,
+            negativePrototypes = negPrototypes.size,
+            learnedScenes = sceneMap.size,
+            level = lvl,
+            levelProgress = prog.coerceIn(0f, 1f),
+            favoriteGuideline = favG,
+            favoriteEmphasis = favE,
+            avgZoomBias = if (wSum > 0) zSum / wSum else 0f,
+            avgEvBias = if (wSum > 0) eSum / wSum else 0f
+        )
+    }
+
+    private fun emitSnapshotLocked() {
+        _snapshot.value = computeSnapshotLocked()
+    }
+
+    @Synchronized
+    private fun ensureLoaded(context: Context) {
+        if (loaded) return
+        loaded = true
+        val appCtx = context.applicationContext
+        enabledFlag = runCatching {
+            appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean(KEY_ENABLED, true)
+        }.getOrDefault(true)
+
+        runCatching {
+            val file = File(appCtx.filesDir, BRAIN_FILENAME)
+            if (!file.exists()) return@runCatching
+            val root = JSONObject(file.readText())
+            totalSamples = root.optInt("totalSamples", 0)
+            manualCorrections = root.optInt("manualCorrections", 0)
+
+            val scenesObj = root.optJSONObject("scenes")
+            if (scenesObj != null) {
+                val keys = scenesObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val obj = scenesObj.optJSONObject(k) ?: continue
+                    val sw = SceneWeights(
+                        samples = obj.optInt("samples", 0),
+                        zoomBias = obj.optDouble("zoomBias", 0.0).toFloat(),
+                        evBias = obj.optDouble("evBias", 0.0).toFloat()
+                    )
+                    readFloatMap(obj.optJSONObject("gWins"), sw.guidelineWins)
+                    readFloatMap(obj.optJSONObject("gTrials"), sw.guidelineTrials)
+                    readFloatMap(obj.optJSONObject("eWins"), sw.emphasisWins)
+                    readFloatMap(obj.optJSONObject("lWins"), sw.lookWins)
+                    sceneMap[k] = sw
+                }
+            }
+            readPrototypes(root.optJSONArray("posProtos"), posPrototypes, MAX_POS_PROTOTYPES)
+            readPrototypes(root.optJSONArray("negProtos"), negPrototypes, MAX_NEG_PROTOTYPES)
+        }
+        emitSnapshotLocked()
+    }
+
+    private fun persistLocked(context: Context) {
+        runCatching {
+            val root = JSONObject().apply {
+                put("version", 700)
+                put("totalSamples", totalSamples)
+                put("manualCorrections", manualCorrections)
+                val scenesObj = JSONObject()
+                for ((k, sw) in sceneMap) {
+                    scenesObj.put(
+                        k,
+                        JSONObject().apply {
+                            put("samples", sw.samples)
+                            put("zoomBias", sw.zoomBias.toDouble())
+                            put("evBias", sw.evBias.toDouble())
+                            put("gWins", writeFloatMap(sw.guidelineWins))
+                            put("gTrials", writeFloatMap(sw.guidelineTrials))
+                            put("eWins", writeFloatMap(sw.emphasisWins))
+                            put("lWins", writeFloatMap(sw.lookWins))
+                        }
+                    )
+                }
+                put("scenes", scenesObj)
+                put("posProtos", writePrototypes(posPrototypes))
+                put("negProtos", writePrototypes(negPrototypes))
+            }
+            val file = File(context.applicationContext.filesDir, BRAIN_FILENAME)
+            file.writeText(root.toString())
+        }
+    }
+
+    private fun readFloatMap(obj: JSONObject?, out: MutableMap<String, Float>) {
+        if (obj == null) return
+        val it = obj.keys()
+        while (it.hasNext()) {
+            val k = it.next()
+            out[k] = obj.optDouble(k, 0.0).toFloat()
+        }
+    }
+
+    private fun writeFloatMap(map: Map<String, Float>): JSONObject {
+        val obj = JSONObject()
+        for ((k, v) in map) obj.put(k, v.toDouble())
+        return obj
+    }
+
+    private fun readPrototypes(arr: JSONArray?, out: ArrayList<VisualPrototype>, maxSize: Int) {
+        if (arr == null) return
+        val start = max(0, arr.length() - maxSize)
+        for (i in start until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val embArr = obj.optJSONArray("e") ?: continue
+            if (embArr.length() != EMBED_DIM) continue
+            val vec = FloatArray(EMBED_DIM) { idx -> embArr.optDouble(idx, 0.0).toFloat() }
+            out.add(
+                VisualPrototype(
+                    embedding = vec,
+                    sceneKey = obj.optString("s", "object_indoor"),
+                    zoom = obj.optDouble("z", 1.0).toFloat(),
+                    ev = obj.optDouble("ev", 0.0).toFloat(),
+                    guideline = obj.optString("g", GudoGuidelineType.CROSS.name),
+                    emphasis = obj.optString("m", AiEmphasisMode.AUTO.name),
+                    lookId = obj.optString("l", "normal"),
+                    timestampMs = obj.optLong("t", 0L)
+                )
+            )
+        }
+    }
+
+    private fun writePrototypes(list: List<VisualPrototype>): JSONArray {
+        val arr = JSONArray()
+        for (p in list) {
+            val embArr = JSONArray()
+            for (v in p.embedding) {
+                // Round to 4 decimals for compact JSON storage
+                embArr.put(kotlin.math.round(v * 10000f) / 10000.0)
+            }
+            arr.put(
+                JSONObject().apply {
+                    put("e", embArr)
+                    put("s", p.sceneKey)
+                    put("z", p.zoom.toDouble())
+                    put("ev", p.ev.toDouble())
+                    put("g", p.guideline)
+                    put("m", p.emphasis)
+                    put("l", p.lookId)
+                    put("t", p.timestampMs)
+                }
+            )
+        }
+        return arr
+    }
+}

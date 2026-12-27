@@ -373,7 +373,11 @@ object VisionAdvisorClient {
                 val dist = abs(det.box.centerX - focusX) + abs(det.box.centerY - focusY)
                 (if (inside) 2.2f else 0f) - dist * 1.4f
             } else 0f
-            val learnedBias = AiLearningMemory.getOfflineSubjectMultiplier(context, det.label, det.box, currentYaw, currentPitch)
+            val dinoTasteBias = if (dinoGrid != null && context != null) {
+                val candEmb = runCatching { DINOv2SemanticEngine.computePooledTasteEmbedding(dinoGrid, det.box) }.getOrNull()
+                OnDeviceMlTasteEngine.scoreCandidateEmbedding(context, candEmb)
+            } else 1.0f
+            val learnedBias = (AiLearningMemory.getOfflineSubjectMultiplier(context, det.label, det.box, currentYaw, currentPitch) * dinoTasteBias).coerceIn(0.20f, 1.50f)
             val sharpness = runCatching { HeroSubjectRanker.estimateBoxSharpness(aiBitmap, det.box) }.getOrDefault(0.5f)
             val baseScore = HeroSubjectRanker.scoreCandidate(
                 candidate = HeroSubjectRanker.HeroCandidate(
@@ -1993,7 +1997,7 @@ object VisionAdvisorClient {
                     isIndonesian = isIndonesian
                 )
                 HybridAiFusionHub.recordOnlineCalibration(fusedOnline)
-                val singleBestOnline = selectSingleBestFrame(fusedOnline, isIndonesian, emphasisMode)
+                val singleBestOnline = selectSingleBestFrame(fusedOnline, isIndonesian, emphasisMode, context)
                 return@runCatching remapLookaheadToFullScreen(mapResultToScreenCoords(singleBestOnline, orientationSnapDeg), lookahead, lighting)
             }
 
@@ -2044,7 +2048,7 @@ object VisionAdvisorClient {
                 mlDetections = mlDetections,
                 geometry = geometry
             )
-            val offlineWithGem = selectSingleBestFrame(offlineRes, isIndonesian, emphasisMode)
+            val offlineWithGem = selectSingleBestFrame(offlineRes, isIndonesian, emphasisMode, context)
             val vlmAdvice = localVlmAdvice ?: if (OfflineVlmDirectorEngine.isModelReady(context)) {
                 OfflineVlmDirectorEngine.describeAndDirectOffline(
                     context = context,
@@ -2227,7 +2231,7 @@ object VisionAdvisorClient {
         ).getOrNull()
 
         if (hybrid != null && hybrid.subjects.isNotEmpty()) {
-            val single = selectSingleBestFrame(hybrid)
+            val single = selectSingleBestFrame(hybrid, isIndonesian, AiEmphasisMode.AUTO, context)
             val sub = single.subjects.first()
             val rotBox = reframeToRuleOfThirds(sub.box)
             val rotAngles = sub.angles.map { ang ->
@@ -2299,7 +2303,8 @@ object VisionAdvisorClient {
     private fun selectSingleBestFrame(
         result: AiFramingResult,
         isIndonesian: Boolean = true,
-        emphasisMode: AiEmphasisMode = AiEmphasisMode.AUTO
+        emphasisMode: AiEmphasisMode = AiEmphasisMode.AUTO,
+        context: Context? = null
     ): AiFramingResult {
         if (result.subjects.isEmpty()) return result
         val idx = result.selectedSubjectIndex.coerceIn(0, result.subjects.lastIndex)
@@ -2322,11 +2327,14 @@ object VisionAdvisorClient {
             selectedAngleIndex = 0
         )
         val guideline = resolveGudoGuideline(collapsed)
-        val summary = resolveGudoSummary(collapsed, guideline, isIndonesian)
-        return collapsed.copy(
-            guidelineType = guideline,
-            gudoSummary = summary
+        val baseWithGudo = collapsed.copy(guidelineType = guideline)
+        val mlAdjusted = OnDeviceMlTasteEngine.applyLearnedAdjustments(
+            context = context,
+            result = baseWithGudo,
+            sceneEmbedding = DINOv2SemanticEngine.getRecentSceneEmbedding()
         )
+        val summary = resolveGudoSummary(mlAdjusted, mlAdjusted.guidelineType, isIndonesian)
+        return mlAdjusted.copy(gudoSummary = summary)
     }
 
     private fun mapResultToScreenCoords(result: AiFramingResult, snapDeg: Int): AiFramingResult {

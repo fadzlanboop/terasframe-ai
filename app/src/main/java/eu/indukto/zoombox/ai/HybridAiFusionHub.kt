@@ -101,7 +101,7 @@ object HybridAiFusionHub {
             }
             if (skySeg != null) {
                 parts.add(
-                    "FFNET_SKY_SCENE: sky=${(skySeg.skyRatio * 100).toInt()}%, veg=${(skySeg.vegetationRatio * 100).toInt()}%, bldg=${(skySeg.buildingRatio * 100).toInt()}%, outdoor=${skySeg.isOutdoorSkyDominant}"
+                    "FFNET_SKY_SCENE: sky=${(skySeg.skyRatio * 100).toInt()}%, veg=${(skySeg.vegetationRatio * 100).toInt()}%, bldg=${(skySeg.architectureRatio * 100).toInt()}%, outdoor=${skySeg.isOutdoorScene}"
                 )
             }
             val activePrior = getFreshOnlinePrior(nowMs)
@@ -124,9 +124,9 @@ object HybridAiFusionHub {
                 lightingEvOffset = effectiveEv,
                 promptBlock = parts.joinToString(" | "),
                 skyRatio = skySeg?.skyRatio ?: 0f,
-                isOutdoorSky = skySeg?.isOutdoorSkyDominant ?: false,
+                isOutdoorSky = skySeg?.isOutdoorScene ?: false,
                 vegetationRatio = skySeg?.vegetationRatio ?: 0f,
-                buildingRatio = skySeg?.buildingRatio ?: 0f
+                buildingRatio = skySeg?.architectureRatio ?: 0f
             ).also {
                 cachedBrief = it
                 cachedBriefAtMs = nowMs

@@ -34,6 +34,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -2608,6 +2610,7 @@ fun AiViewfinderOverlay(
             GudoCamCompositionHud(
                 aiState = aiState,
                 result = result,
+                levelState = levelState,
                 alignDist = alignDist,
                 isLevel = isLevel,
                 isIndonesian = isIndonesian,
@@ -2622,6 +2625,7 @@ fun AiViewfinderOverlay(
 private fun BoxScope.GudoCamCompositionHud(
     aiState: AiFramingUiState,
     result: AiFramingResult,
+    levelState: LevelState,
     alignDist: Float,
     isLevel: Boolean,
     isIndonesian: Boolean,
@@ -2630,11 +2634,25 @@ private fun BoxScope.GudoCamCompositionHud(
 ) {
     val isStage2 = aiState.gudoStage2ZoomConfirmed || aiState.stage == AiFlowStage.LOCKED
     val isAlignedNow = alignDist <= 0.16f
-    val isFullyAligned = isAlignedNow && isLevel
+    val snapDeg = levelState.orientationSnapDeg
+    val rollAbs = kotlin.math.abs(levelState.rollDegrees)
+    // v7.1.0 Creative Tilt / Dutch Angle tolerance for diagonal & low-angle hero compositions
+    val isCreativeTilt = !isLevel && rollAbs in 12f..38f && (
+        result.rule == CompositionRule.DIAGONAL_DYNAMIC ||
+            result.rule == CompositionRule.LOW_ANGLE_HERO
+        )
+    val isFullyAligned = isAlignedNow && (isLevel || isCreativeTilt)
     val gudoOrange = Color(0xFFFF9F1C)
     val gudoGreen = Color(0xFF2ED573)
 
-    // Stage 2: Glowing Orange Composition Guideline + Green Outer Border Glow when aligned
+    // Smooth Samsung/iPhone-style in-place 360° UI rotation (0°, +90°, -90°, 180°) with zero preview blink
+    val uiRotDeg by animateFloatAsState(
+        targetValue = snapDeg.toFloat(),
+        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+        label = "gudoHudRot"
+    )
+
+    // Stage 2: Gravity-Aligned 4 Glowing Orange Guidelines across ALL orientations (Portrait, Landscape L/R, 180°, Tilt)
     if (isStage2) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
@@ -2644,6 +2662,22 @@ private fun BoxScope.GudoCamCompositionHud(
             val lineColor = if (isFullyAligned) gudoGreen.copy(alpha = 0.88f) else gudoOrange.copy(alpha = 0.88f)
             val glowColor = if (isFullyAligned) gudoGreen.copy(alpha = 0.24f) else gudoOrange.copy(alpha = 0.22f)
 
+            // Maps upright normalized (ux, uy) in user's current viewing orientation back to portrait Canvas coords
+            fun uprightToScreen(ux: Float, uy: Float): Offset = when (snapDeg) {
+                90 -> Offset((1f - uy) * w, ux * h)
+                -90, 270 -> Offset(uy * w, (1f - ux) * h)
+                180, -180 -> Offset((1f - ux) * w, (1f - uy) * h)
+                else -> Offset(ux * w, uy * h)
+            }
+
+            // Subject center mapped into upright coordinates so 1/3 Vertical & Radial follow the user's true left/right
+            val subjUx = when (snapDeg) {
+                90 -> result.box.centerY
+                -90, 270 -> 1f - result.box.centerY
+                180, -180 -> 1f - result.box.centerX
+                else -> result.box.centerX
+            }
+
             fun drawGuideLine(start: Offset, end: Offset) {
                 drawLine(color = glowColor, start = start, end = end, strokeWidth = glowPx)
                 drawLine(color = lineColor, start = start, end = end, strokeWidth = strokePx)
@@ -2651,31 +2685,31 @@ private fun BoxScope.GudoCamCompositionHud(
 
             when (result.guidelineType) {
                 GudoGuidelineType.CROSS -> {
-                    drawGuideLine(Offset(w * 0.5f, 0f), Offset(w * 0.5f, h))
-                    drawGuideLine(Offset(0f, h * 0.5f), Offset(w, h * 0.5f))
+                    drawGuideLine(uprightToScreen(0.5f, 0f), uprightToScreen(0.5f, 1f))
+                    drawGuideLine(uprightToScreen(0f, 0.5f), uprightToScreen(1f, 0.5f))
                 }
                 GudoGuidelineType.CENTER_VERTICAL -> {
-                    drawGuideLine(Offset(w * 0.5f, 0f), Offset(w * 0.5f, h))
+                    drawGuideLine(uprightToScreen(0.5f, 0f), uprightToScreen(0.5f, 1f))
                 }
                 GudoGuidelineType.ONE_THIRD_VERTICAL -> {
-                    val xFrac = if (result.box.centerX < 0.5f) 0.333f else 0.667f
-                    drawGuideLine(Offset(w * xFrac, 0f), Offset(w * xFrac, h))
+                    val xFrac = if (subjUx < 0.5f) 0.333f else 0.667f
+                    drawGuideLine(uprightToScreen(xFrac, 0f), uprightToScreen(xFrac, 1f))
                 }
                 GudoGuidelineType.RADIAL_LOWER_RIGHT -> {
-                    val fx = if (result.box.centerX < 0.45f) w * 0.333f else w * 0.667f
-                    val fy = h * 0.64f
-                    val focal = Offset(fx, fy)
-                    drawGuideLine(focal, Offset(0f, 0f))
-                    drawGuideLine(focal, Offset(w, 0f))
-                    drawGuideLine(focal, Offset(fx, 0f))
-                    drawGuideLine(focal, Offset(0f, fy))
-                    drawGuideLine(focal, Offset(w, fy))
-                    drawGuideLine(focal, Offset(0f, h))
-                    drawGuideLine(focal, Offset(w, h))
+                    val fx = if (subjUx < 0.45f) 0.333f else 0.667f
+                    val fy = 0.64f
+                    val focal = uprightToScreen(fx, fy)
+                    drawGuideLine(focal, uprightToScreen(0f, 0f))
+                    drawGuideLine(focal, uprightToScreen(1f, 0f))
+                    drawGuideLine(focal, uprightToScreen(fx, 0f))
+                    drawGuideLine(focal, uprightToScreen(0f, fy))
+                    drawGuideLine(focal, uprightToScreen(1f, fy))
+                    drawGuideLine(focal, uprightToScreen(0f, 1f))
+                    drawGuideLine(focal, uprightToScreen(1f, 1f))
                 }
             }
 
-            // Luminous Green Outer Border Glow when subject & phone level align
+            // Luminous Green Outer Border Glow when subject & phone level (or creative tilt) align
             if (isFullyAligned) {
                 drawRect(
                     color = gudoGreen.copy(alpha = 0.30f),
@@ -2689,8 +2723,36 @@ private fun BoxScope.GudoCamCompositionHud(
         }
     }
 
+    // Dynamic 360° anchor slots so every HUD control stays on the user's true Top / Bottom / Right edge
+    val topPillAlignment = when (snapDeg) {
+        90 -> Alignment.CenterEnd
+        -90, 270 -> Alignment.CenterStart
+        180, -180 -> Alignment.BottomCenter
+        else -> Alignment.TopCenter
+    }
+    val emphasisAlignment = when (snapDeg) {
+        90 -> Alignment.BottomCenter
+        -90, 270 -> Alignment.TopCenter
+        180, -180 -> Alignment.CenterStart
+        else -> Alignment.CenterEnd
+    }
+    val zoomPillAlignment = when (snapDeg) {
+        90 -> Alignment.CenterStart
+        -90, 270 -> Alignment.CenterEnd
+        180, -180 -> Alignment.TopCenter
+        else -> Alignment.BottomCenter
+    }
+    val summaryAlignment = when (snapDeg) {
+        90 -> Alignment.TopStart
+        -90, 270 -> Alignment.BottomEnd
+        180, -180 -> Alignment.TopEnd
+        else -> Alignment.BottomStart
+    }
+
     // Top Status Pill (Stage 1: Align -> Tap Zoom | Stage 2: Subject Aligned with Guideline!)
     val topLabel = when {
+        isStage2 && isCreativeTilt && isAlignedNow ->
+            if (isIndonesian) "Sudut miring pas • Siap jepret!" else "Creative tilt aligned!"
         isStage2 && isFullyAligned ->
             if (isIndonesian) "Subjek sejajar garis panduan!" else "Subject aligned with guideline!"
         isStage2 ->
@@ -2703,8 +2765,9 @@ private fun BoxScope.GudoCamCompositionHud(
     }
     Box(
         modifier = Modifier
-            .align(Alignment.TopCenter)
-            .padding(top = 12.dp)
+            .align(topPillAlignment)
+            .padding(14.dp)
+            .graphicsLayer { rotationZ = uiRotDeg }
             .clip(RoundedCornerShape(18.dp))
             .background(
                 if ((isStage2 && isFullyAligned) || (!isStage2 && isAlignedNow)) {
@@ -2727,8 +2790,9 @@ private fun BoxScope.GudoCamCompositionHud(
     // Right-Edge Vertical Emphasis Selector ("What to emphasize?": Person / AUTO / Background)
     Column(
         modifier = Modifier
-            .align(Alignment.CenterEnd)
-            .padding(end = 8.dp)
+            .align(emphasisAlignment)
+            .padding(if (kotlin.math.abs(snapDeg) == 90) 14.dp else 8.dp)
+            .graphicsLayer { rotationZ = uiRotDeg }
             .clip(RoundedCornerShape(16.dp))
             .background(Color(0xA6121418))
             .padding(horizontal = 4.dp, vertical = 6.dp),
@@ -2758,11 +2822,17 @@ private fun BoxScope.GudoCamCompositionHud(
     // Stage 1: Tappable Glowing Green Zoom Confirmation Pill ("✓ 1.6x")
     if (!isStage2) {
         val zoomVal = result.suggestedZoom.coerceIn(1.0f, 6.0f)
-        val zoomText = String.format(java.util.Locale.US, "✓ %.1fx", zoomVal)
+        val zoomText = String.format(Locale.US, "✓ %.1fx", zoomVal)
         Box(
             modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 52.dp)
+                .align(zoomPillAlignment)
+                .padding(
+                    bottom = if (snapDeg == 0) 52.dp else 16.dp,
+                    top = if (kotlin.math.abs(snapDeg) == 180) 52.dp else 16.dp,
+                    start = 16.dp,
+                    end = 16.dp
+                )
+                .graphicsLayer { rotationZ = uiRotDeg }
                 .clip(RoundedCornerShape(20.dp))
                 .background(if (isAlignedNow) gudoGreen else Color(0xCC1E2622))
                 .border(1.2.dp, gudoGreen, RoundedCornerShape(20.dp))
@@ -2778,12 +2848,19 @@ private fun BoxScope.GudoCamCompositionHud(
         }
     }
 
-    // Stage 2: Bottom-Left Translucent "Summary" Card + "Main subject" Tag
+    // Stage 2: Translucent "Summary" Card + "Main subject" Tag (rotates cleanly in Landscape & 180°)
     if (isStage2 && result.gudoSummary.isNotBlank()) {
         Column(
             modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(start = 10.dp, end = 64.dp, bottom = 50.dp)
+                .align(summaryAlignment)
+                .padding(
+                    start = if (snapDeg == 0) 10.dp else 14.dp,
+                    end = if (snapDeg == 0) 64.dp else 14.dp,
+                    bottom = if (snapDeg == 0) 50.dp else 16.dp,
+                    top = if (snapDeg == 0) 10.dp else 16.dp
+                )
+                .widthIn(max = if (kotlin.math.abs(snapDeg) == 90) 240.dp else 300.dp)
+                .graphicsLayer { rotationZ = uiRotDeg }
                 .clip(RoundedCornerShape(14.dp))
                 .background(Color(0xBA111317))
                 .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(14.dp))

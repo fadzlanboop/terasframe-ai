@@ -77,7 +77,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import eu.indukto.zoombox.ui.theme.FilmDarkColorScheme
 import eu.indukto.zoombox.ai.AutoFilterMode
+import eu.indukto.zoombox.ai.AiLearningMemory
 import eu.indukto.zoombox.ai.OfflineVlmDirectorEngine
+import eu.indukto.zoombox.ai.OnDeviceMlTasteEngine
+import java.util.Locale
 import eu.indukto.zoombox.ui.theme.UiStyle
 import eu.indukto.zoombox.zoom.AspectRatio
 import eu.indukto.zoombox.zoom.CaptureExtension
@@ -718,6 +721,102 @@ private fun SettingsContent(
                                         }
                                     }
                                 }
+                            },
+                            colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+                        )
+                        CardDivider()
+                        val mlBrain by OnDeviceMlTasteEngine.snapshot.collectAsState()
+                        LaunchedEffect(Unit) {
+                            OnDeviceMlTasteEngine.refreshSnapshot(context)
+                        }
+                        ListItem(
+                            headlineContent = {
+                                Text(
+                                    text = if (isIndonesian) {
+                                        "Otak AI Belajar Mandiri (On-Device ML · Lv.${mlBrain.level})"
+                                    } else {
+                                        "Self-Learning AI Brain (On-Device ML · Lv.${mlBrain.level})"
+                                    },
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            },
+                            supportingContent = {
+                                Column {
+                                    val favGuide = mlBrain.favoriteGuideline?.let {
+                                        if (isIndonesian) it.labelId else it.labelEn
+                                    } ?: "-"
+                                    val favEmph = mlBrain.favoriteEmphasis?.let {
+                                        if (isIndonesian) it.labelId else it.labelEn
+                                    } ?: "AUTO"
+                                    val biasStr = String.format(
+                                        Locale.US,
+                                        "Zoom %+.2fx · EV %+.2f",
+                                        mlBrain.avgZoomBias,
+                                        mlBrain.avgEvBias
+                                    )
+                                    val statsLine = if (isIndonesian) {
+                                        if (!mlBrain.enabled) {
+                                            "Nonaktif — AI tidak mencatat pola fotomu."
+                                        } else if (mlBrain.totalSamples == 0) {
+                                            "Aktif · Siap belajar dari jepretan, koreksi manual EV/zoom, & sidik visual DINOv2."
+                                        } else {
+                                            "${mlBrain.totalSamples} sampel (${mlBrain.manualCorrections} koreksi manual) · ${mlBrain.positivePrototypes}+/${mlBrain.negativePrototypes}- visual DINOv2 · ${mlBrain.learnedScenes} adegan\nFavorit: $favGuide · $favEmph · $biasStr"
+                                        }
+                                    } else {
+                                        if (!mlBrain.enabled) {
+                                            "Paused — AI is not recording your framing habits."
+                                        } else if (mlBrain.totalSamples == 0) {
+                                            "Active · Ready to learn from captures, manual EV/zoom edits & DINOv2 visual taste."
+                                        } else {
+                                            "${mlBrain.totalSamples} samples (${mlBrain.manualCorrections} manual edits) · ${mlBrain.positivePrototypes}+/${mlBrain.negativePrototypes}- DINOv2 taste · ${mlBrain.learnedScenes} scenes\nFav: $favGuide · $favEmph · $biasStr"
+                                        }
+                                    }
+                                    Text(
+                                        text = statsLine,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    if (mlBrain.enabled) {
+                                        Spacer(Modifier.height(6.dp))
+                                        LinearProgressIndicator(
+                                            progress = { mlBrain.levelProgress },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                    if (mlBrain.totalSamples > 0 || mlBrain.positivePrototypes > 0) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                            horizontalArrangement = Arrangement.End
+                                        ) {
+                                            TextButton(
+                                                onClick = {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    AiLearningMemory.reset(context)
+                                                    OnDeviceMlTasteEngine.reset(context)
+                                                }
+                                            ) {
+                                                Text(if (isIndonesian) "Reset Otak AI" else "Reset AI Brain")
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            leadingContent = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Tune,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            },
+                            trailingContent = {
+                                Switch(
+                                    checked = mlBrain.enabled,
+                                    onCheckedChange = { checked ->
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        OnDeviceMlTasteEngine.setEnabled(context, checked)
+                                    }
+                                )
                             },
                             colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
                         )

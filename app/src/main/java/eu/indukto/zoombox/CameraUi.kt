@@ -234,6 +234,8 @@ import eu.indukto.zoombox.ai.AiFramingResult
 import eu.indukto.zoombox.ai.AiFramingUiState
 import eu.indukto.zoombox.ai.AiReviewSession
 import eu.indukto.zoombox.ai.AiLearningMemory
+import eu.indukto.zoombox.ai.DINOv2SemanticEngine
+import eu.indukto.zoombox.ai.OnDeviceMlTasteEngine
 import eu.indukto.zoombox.ai.AiSoundFx
 import eu.indukto.zoombox.ai.AiSubjectTracker
 import eu.indukto.zoombox.ai.AiInfoDialog
@@ -2953,6 +2955,14 @@ fun CameraActiveScreen(
             aiLockedInSession = true
             AiLearningMemory.recordPreference(aiContext, cur.rule, mm, cur.recommendedLookId)
             AiLearningMemory.recordSubjectChoice(aiContext, acceptedLabel = cur.subject, rejectedLabel = null)
+            OnDeviceMlTasteEngine.recordShotAccepted(
+                context = aiContext,
+                result = cur,
+                actualZoom = viewModel.digitalZoomRatio.value,
+                actualEv = cur.suggestedEv,
+                emphasisMode = aiFramingState.emphasisMode,
+                embedding = DINOv2SemanticEngine.getRecentSceneEmbedding()
+            )
             val evSuffix = if (kotlin.math.abs(cur.suggestedEv) >= 0.2f) {
                 val sign = if (cur.suggestedEv > 0f) "+" else ""
                 " • ${sign}${String.format(java.util.Locale.US, "%.1f", cur.suggestedEv)} EV"
@@ -4016,6 +4026,13 @@ fun CameraActiveScreen(
                         shownDurationMs = elapsedMs,
                         didLockOrCapture = aiLockedInSession
                     )
+                    OnDeviceMlTasteEngine.recordDismissNegative(
+                        context = aiContext,
+                        result = dismissedRes,
+                        shownDurationMs = elapsedMs,
+                        didLockOrCapture = aiLockedInSession,
+                        embedding = DINOv2SemanticEngine.getRecentSceneEmbedding()
+                    )
                 }
                 aiResultShownAtMs = 0L
                 aiLockedInSession = false
@@ -4045,6 +4062,7 @@ fun CameraActiveScreen(
             },
             onEmphasisChange = { newMode ->
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                OnDeviceMlTasteEngine.recordEmphasisSelection(aiContext, aiFramingState.result, newMode)
                 aiFramingState = aiFramingState.copy(
                     emphasisMode = newMode,
                     gudoStage2ZoomConfirmed = false
@@ -4058,6 +4076,14 @@ fun CameraActiveScreen(
                 if (!isFrontCamera && targetZoom > 1.02f) {
                     runCatching { viewModel.setZoom(targetZoom.coerceIn(1.0f, 6.0f)) }
                 }
+                OnDeviceMlTasteEngine.recordManualZoomOrEvCorrection(
+                    context = aiContext,
+                    result = aiFramingState.result,
+                    userZoom = targetZoom,
+                    userEv = aiFramingState.autoEvApplied,
+                    emphasisMode = aiFramingState.emphasisMode,
+                    embedding = DINOv2SemanticEngine.getRecentSceneEmbedding()
+                )
                 if (aiFramingState.soundFxEnabled) {
                     aiScope.launch { AiSoundFx.playTick() }
                 }
@@ -4069,6 +4095,7 @@ fun CameraActiveScreen(
             },
             onApplyAiFilter = { lookId ->
                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                OnDeviceMlTasteEngine.recordFilterChoice(aiContext, aiFramingState.result, lookId, accepted = true)
                 val prev = aiFramingState.previousLookId ?: activeLookId
                 runCatching { viewModel.setLook(lookId) }
                 aiFramingState = aiFramingState.copy(
@@ -4078,6 +4105,9 @@ fun CameraActiveScreen(
             },
             onUndoAiFilter = {
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                aiFramingState.appliedLookId?.let { rejectedLook ->
+                    OnDeviceMlTasteEngine.recordFilterChoice(aiContext, aiFramingState.result, rejectedLook, accepted = false)
+                }
                 val prev = aiFramingState.previousLookId ?: "normal"
                 runCatching { viewModel.setLook(prev) }
                 aiFramingState = aiFramingState.copy(appliedLookId = null)
@@ -4087,6 +4117,14 @@ fun CameraActiveScreen(
                 if (!isFrontCamera) {
                     val nextZoom = (viewModel.digitalZoomRatio.value + 0.5f).coerceIn(1f, 8f)
                     runCatching { viewModel.setZoom(nextZoom) }
+                    OnDeviceMlTasteEngine.recordManualZoomOrEvCorrection(
+                        context = aiContext,
+                        result = aiFramingState.result,
+                        userZoom = nextZoom,
+                        userEv = aiFramingState.autoEvApplied,
+                        emphasisMode = aiFramingState.emphasisMode,
+                        embedding = DINOv2SemanticEngine.getRecentSceneEmbedding()
+                    )
                 }
             },
             onYourFrameDrawn = { drawnBox ->
@@ -4129,6 +4167,13 @@ fun CameraActiveScreen(
                     if (snap != null) {
                         runCatching { subjectTracker.initialize(snap, lensEnhancedManual.box) }
                     }
+                    // v7.0.0 Record supervised manual box correction into On-Device ML Taste Engine
+                    OnDeviceMlTasteEngine.recordManualBoxDrawn(
+                        context = aiContext,
+                        result = lensEnhancedManual,
+                        emphasisMode = aiFramingState.emphasisMode,
+                        embedding = DINOv2SemanticEngine.getRecentSceneEmbedding()
+                    )
                     // v6.8.0 Auto-apply AI-recommended exposure (EV) & zoom for manual box;
                     // keep color filter look as a clickable suggestion pill in the overlay.
                     if (lensEnhancedManual.suggestedEv != 0f) {

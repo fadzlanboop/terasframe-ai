@@ -297,7 +297,9 @@ object AiLearningMemory {
             if (!topRule.isNullOrBlank()) add("likes $topRule")
             if (!topLook.isNullOrBlank() && topLook != "normal") add("prefers $topLook tone")
         }
-        if (parts.isEmpty()) "" else "User learned taste ($total shots): ${parts.joinToString(", ")}."
+        val legacy = if (parts.isEmpty()) "" else "User learned taste ($total shots): ${parts.joinToString(", ")}."
+        val mlHint = OnDeviceMlTasteEngine.buildMlPromptHint(context, null)
+        listOf(legacy, mlHint).filter { it.isNotBlank() }.joinToString(" ")
     }.getOrDefault("")
 
     fun getSummaryLabel(context: Context, isIndonesian: Boolean): String = runCatching {
@@ -365,6 +367,7 @@ object AiLearningMemory {
         runCatching {
             synchronized(recentRejects) { recentRejects.clear() }
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().clear().apply()
+            OnDeviceMlTasteEngine.reset(context)
         }
     }
 }
