@@ -2228,7 +2228,8 @@ class CameraViewModel @JvmOverloads constructor(
                 eu.indukto.zoombox.color.SamsungCoolCastNeutralizer.neutralize(
                     source = finalBitmap,
                     lookId = lookId,
-                    userTemperature = _temperature.value
+                    userTemperature = _temperature.value,
+                    context = context
                 )
             } catch (e: OutOfMemoryError) {
                 Log.w("CameraViewModel", "Cool-cast neutralizer skipped due to low memory", e)

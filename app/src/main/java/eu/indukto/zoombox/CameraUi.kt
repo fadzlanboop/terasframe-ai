@@ -3167,7 +3167,7 @@ fun CameraActiveScreen(
                                 }
                                 // Cinematic AI Compose flow (reference video): stay at 1.0x while user aims at the
                                 // colored ring, then trigger the glowing crop-frame -> smooth full-viewfinder auto-zoom on LOCK!
-                                if (!isFrontCamera && selectedLensRole == LensRole.PRIMARY) {
+                                if (!isFrontCamera) {
                                     runCatching { viewModel.setZoom(1.0f) }
                                 }
                                 val lensEnhancedFraming = VisionAdvisorClient.computeSmartLensSuggestion(
@@ -3414,6 +3414,8 @@ fun CameraActiveScreen(
         // Live Ambient Auto-Filter Engine: automatically adapts film LUT to live lighting
         // (golden hour, low-light moody, backlit sunlit spill, cool daylight, lush foliage)
         // with 2-reading hysteresis so the preview smoothly crossfades without flickering.
+        val palmShutterCallbackRef = remember { mutableStateOf<(() -> Unit)?>(null) }
+
         LaunchedEffect(
             aiFramingState.autoFilterMode,
             aiFramingState.stage,
@@ -3495,6 +3497,18 @@ fun CameraActiveScreen(
                             }
                             if (pendingStreak >= 2 && viewModel.activeLookId.value != recLookId) {
                                 runCatching { viewModel.setLook(recLookId) }
+                            }
+                        }
+                        if (!captureInFlight && timerCountdown < 0 && !screenFlashActive &&
+                            (aiFramingState.stage == AiFlowStage.IDLE || aiFramingState.stage == AiFlowStage.LOCKED)
+                        ) {
+                            val gestureRes = withContext(Dispatchers.Default) {
+                                eu.indukto.zoombox.ai.HandGestureShutterEngine.detectShutterGesture(aiContext, snap)
+                            }
+                            if (gestureRes.shouldTriggerShutter) {
+                                withContext(Dispatchers.Main) {
+                                    palmShutterCallbackRef.value?.invoke()
+                                }
                             }
                         }
                     }
@@ -3994,7 +4008,8 @@ fun CameraActiveScreen(
                 aiResultShownAtMs = 0L
                 aiLockedInSession = false
                 subjectTracker.reset()
-                if (!isFrontCamera && selectedLensRole == LensRole.PRIMARY) {
+                if (!isFrontCamera) {
+                    if (currentHwZoomRef.floatValue > 1.01f) isZoomingOutAfterAi = true
                     runCatching { viewModel.setZoom(1.0f) }
                 }
                 if (aiFramingState.autoEvApplied != null) {
@@ -4350,8 +4365,11 @@ fun CameraActiveScreen(
             viewModel.playShutterSound()
             if (showFlashAnimation) flashFlashActive = true
             val currentLens = viewModel.getCurrentLensProfile()
-            val nativeFocalForCrop = if (selectedLensRole == LensRole.PRIMARY)
-                viewModel.lensCatalogResult?.primary?.equivFocalMm else null
+            val nativeFocalForCrop = when (selectedLensRole) {
+                LensRole.PRIMARY -> viewModel.lensCatalogResult?.primary?.equivFocalMm
+                LensRole.ULTRA_WIDE -> viewModel.lensCatalogResult?.ultraWide?.equivFocalMm ?: 13.4f
+                LensRole.TELE -> viewModel.lensCatalogResult?.tele?.equivFocalMm
+            }
             // Selfies always use CameraX JPEG. A RAW route here would open
             // the rear Camera2 device while the front camera is bound, so the
             // shot would never reach the gallery.
@@ -4618,6 +4636,25 @@ fun CameraActiveScreen(
                     screenFlashActive = false
                     // -1 restores the system brightness.
                     runCatching { applyBrightness(oldBrightness) }
+                }
+            }
+        }
+
+        // v6.6.0 Hands-free Open Palm / Victory auto-shutter (2s countdown so user can lower hand)
+        palmShutterCallbackRef.value = {
+            if (!captureInFlight && timerCountdown < 0 && !screenFlashActive) {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                coroutineScope.launch {
+                    try {
+                        timerCountdown = 2
+                        repeat(2) {
+                            kotlinx.coroutines.delay(1000.milliseconds)
+                            timerCountdown--
+                        }
+                        requestCapture()
+                    } finally {
+                        timerCountdown = -1
+                    }
                 }
             }
         }
@@ -5085,6 +5122,9 @@ fun CameraActiveScreen(
                         .clickable {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             if (isAiActiveBtn) {
+                                if (!isFrontCamera && currentHwZoomRef.floatValue > 1.01f) {
+                                    isZoomingOutAfterAi = true
+                                }
                                 aiFramingState = aiFramingState.copy(
                                     stage = AiFlowStage.IDLE,
                                     result = null,
@@ -5093,7 +5133,7 @@ fun CameraActiveScreen(
                                     trackedCenterY = null,
                                     autoShutterProgress = 0f
                                 )
-                                if (!isFrontCamera && selectedLensRole == LensRole.PRIMARY) {
+                                if (!isFrontCamera) {
                                     runCatching { viewModel.setZoom(1.0f) }
                                 }
                             } else {

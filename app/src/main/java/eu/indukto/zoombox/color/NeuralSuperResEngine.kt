@@ -12,17 +12,17 @@ import java.nio.channels.FileChannel
 import kotlin.math.min
 
 /**
- * v6.2.0 On-Device Neural Super-Resolution Engine powered by Qualcomm AI Hub QuickSRNetLarge.
+ * v6.5.0 On-Device Neural Super-Resolution Engine powered by Qualcomm AI Hub Real-ESRGAN-x4plus.
  *
- * Bundled model: `assets/quicksrnetlarge.tflite` (1.67 MB, Universal TFLite FLOAT32).
+ * Primary bundled model: `assets/realesrgan_x4plus.tflite` (63.93 MB, Universal TFLite FLOAT32).
  * - Input:  `[1, 128, 128, 3]` FLOAT32 (`0..1` RGB)
- * - Output: `[1, 512, 512, 3]` FLOAT32 (`0..1` RGB, 4x neural super-resolution)
+ * - Output: `[1, 512, 512, 3]` FLOAT32 (`0..1` RGB, 4x flagship neural super-resolution)
  *
  * Thread-safe (`@Synchronized`) with strict `try/finally` native Bitmap cleanup to prevent
  * leaks or OOM under rapid burst shooting on Samsung Galaxy A56.
  */
 object NeuralSuperResEngine {
-    private const val MODEL_ASSET = "quicksrnetlarge.tflite"
+    private const val MODEL_ASSET = "realesrgan_x4plus.tflite"
     private const val IN_SIZE = 128
     private const val OUT_SIZE = 512
 

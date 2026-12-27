@@ -394,10 +394,19 @@ class KalmanByteTracker {
 
     fun recordMissHold(): StateSnapshot {
         missedFrames++
-        vx = 0f
-        vy = 0f
-        vw = 0f
-        vh = 0f
+        // v6.4.0: Decay velocity smoothly for the first 3 missed frames so brief 1-2 frame
+        // flicker never stalls panning; snap strictly to 0 after frame 3 so it never coasts.
+        if (missedFrames <= 3) {
+            vx *= 0.45f
+            vy *= 0.45f
+            vw *= 0.35f
+            vh *= 0.35f
+        } else {
+            vx = 0f
+            vy = 0f
+            vw = 0f
+            vh = 0f
+        }
         if (missedFrames >= 14) {
             lockedMlKitId = null
         }

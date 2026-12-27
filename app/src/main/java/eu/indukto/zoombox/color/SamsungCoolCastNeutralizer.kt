@@ -1,6 +1,8 @@
 package eu.indukto.zoombox.color
 
+import android.content.Context
 import android.graphics.Bitmap
+import eu.indukto.zoombox.ai.SkySceneSegmenter
 import kotlin.math.max
 import kotlin.math.min
 
@@ -200,7 +202,8 @@ object SamsungCoolCastNeutralizer {
     fun neutralize(
         source: Bitmap,
         lookId: String,
-        userTemperature: Float
+        userTemperature: Float,
+        context: Context? = null
     ): Bitmap {
         if (lookId != "normal" || userTemperature < -0.05f) return source
         val w = source.width
@@ -209,6 +212,10 @@ object SamsungCoolCastNeutralizer {
 
         val profile = analyzeScene(source)
         if (!profile.isIndoorMixedLight) return source
+        if (context != null) {
+            val neuralScene = runCatching { SkySceneSegmenter.analyzeScene(context, source) }.getOrNull()
+            if (neuralScene != null && neuralScene.isOutdoorScene) return source
+        }
 
         val out = if (source.isMutable && source.config == Bitmap.Config.ARGB_8888) {
             source

@@ -95,4 +95,18 @@ object NimaTechnicalScorer {
             if (scaled !== bitmap) runCatching { scaled.recycle() }
         }
     }
+
+    fun scoreCrop(context: Context?, bitmap: Bitmap, box: AiNormalizedBox): Float? {
+        if (context == null || bitmap.isRecycled || bitmap.width < 48 || bitmap.height < 48) return null
+        val x0 = (box.left * bitmap.width).toInt().coerceIn(0, bitmap.width - 16)
+        val y0 = (box.top * bitmap.height).toInt().coerceIn(0, bitmap.height - 16)
+        val cw = (box.width * bitmap.width).toInt().coerceIn(16, bitmap.width - x0)
+        val ch = (box.height * bitmap.height).toInt().coerceIn(16, bitmap.height - y0)
+        val crop = runCatching { Bitmap.createBitmap(bitmap, x0, y0, cw, ch) }.getOrNull() ?: return null
+        return try {
+            scoreBitmap(context, crop)
+        } finally {
+            if (crop !== bitmap) runCatching { crop.recycle() }
+        }
+    }
 }

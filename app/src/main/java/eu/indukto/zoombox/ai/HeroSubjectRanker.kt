@@ -6,11 +6,16 @@ import kotlin.math.abs
 import kotlin.math.hypot
 
 /**
- * 5-Factor Photographer Hero Subject Ranker (TerasFrame v6.0.0).
+ * Multi-Model Photographer Hero Subject Ranker (TerasFrame v6.4.0).
  *
- * Ranks detected local subjects so living/meaningful heroes (people, pets/cats/dogs,
- * focal props) that are in sharp focus near the photographer's visual center or tap
- * point ALWAYS outrank background clutter (patterned floors, tables, couches, chairs).
+ * Combines 5-factor semantic/composition heuristics with real on-device neural signals:
+ * - NIMA Aesthetic (1..10)
+ * - NIMA Technical sharpness/noise/exposure (1..10)
+ * - Depth Anything V2 foreground separation pop (0..1)
+ * - M-LSD leading-line convergence bonus (0..1)
+ *
+ * Excels across people/portraits, pets, cafe/everyday aesthetic objects (coffee, food,
+ * lamps, fans, decor), and architecture/landscape silhouettes while suppressing background clutter.
  */
 object HeroSubjectRanker {
 
@@ -19,18 +24,39 @@ object HeroSubjectRanker {
         val box: AiNormalizedBox,
         val confidence: Float,
         val isPerson: Boolean,
-        val focusSharpness: Float = 0.5f
+        val focusSharpness: Float = 0.5f,
+        val nimaAesthetic: Float? = null,
+        val nimaTechnical: Float? = null,
+        val depthPop: Float? = null,
+        val leadingLineBonus: Float = 0f,
+        val isPet: Boolean = false,
+        val semanticDistinctiveness: Float? = null,
+        val sceneOutdoorBonus: Float = 0f
+    )
+
+    private val petKeywords = setOf(
+        "cat", "kucing", "dog", "anjing", "bird", "burung", "horse", "kuda",
+        "sheep", "domba", "cow", "sapi", "rabbit", "kelinci", "pet"
     )
 
     private val livingHeroKeywords = setOf(
-        "cat", "kucing", "dog", "anjing", "bird", "burung", "horse", "kuda",
         "person", "orang", "man", "woman", "child", "anak", "wajah", "face", "portrait"
+    )
+
+    private val architectureKeywords = setOf(
+        "building", "gedung", "tower", "menara", "roof", "atap", "genteng",
+        "bridge", "jembatan", "tree", "pohon", "silhouette", "siluet", "landmark", "tiang"
     )
 
     private val propHeroKeywords = setOf(
         "cup", "cangkir", "coffee", "kopi", "cake", "kue", "food", "makanan",
+        "dessert", "pastry", "roti", "minuman", "drink", "glass", "gelas",
         "flower", "bunga", "plant", "tanaman", "car", "mobil", "motorcycle", "motor",
-        "bicycle", "sepeda", "guitar", "gitar", "book", "buku", "bottle", "botol"
+        "bicycle", "sepeda", "guitar", "gitar", "book", "buku", "bottle", "botol",
+        "lamp", "lampu", "fan", "kipas", "vase", "vas", "clock", "jam",
+        "camera", "kamera", "poster", "lukisan", "painting", "art", "frame", "bingkai",
+        "decor", "dekor", "sculpture", "patung", "ornament", "laptop", "candle", "lilin",
+        "teapot", "teko", "pizza", "donut", "donat"
     )
 
     private val backgroundClutterKeywords = setOf(
@@ -38,7 +64,7 @@ object HeroSubjectRanker {
         "bed", "kasur", "chair", "kursi", "wall", "dinding", "carpet", "karpet", "bench"
     )
 
-    /** Pure JVM-testable 5-factor hero score (higher = stronger hero). */
+    /** Pure JVM-testable multi-model hero score (higher = stronger hero). */
     fun scoreCandidate(
         candidate: HeroCandidate,
         focusX: Float? = null,
@@ -49,11 +75,13 @@ object HeroSubjectRanker {
 
         // 1. Semantic Hero Weight
         val semanticWeight = when {
-            candidate.isPerson -> 0.34f
+            candidate.isPerson -> 0.36f
+            candidate.isPet || petKeywords.any { lbl.contains(it) } -> 0.34f
             livingHeroKeywords.any { lbl.contains(it) } -> 0.30f
-            propHeroKeywords.any { lbl.contains(it) } -> 0.14f
-            backgroundClutterKeywords.any { lbl.contains(it) } -> -0.28f
-            else -> 0.04f
+            architectureKeywords.any { lbl.contains(it) } -> 0.20f
+            propHeroKeywords.any { lbl.contains(it) } -> 0.18f
+            backgroundClutterKeywords.any { lbl.contains(it) } -> -0.30f
+            else -> 0.05f
         }
 
         // 2. Tap-Focus or Golden/Center Composition Proximity
@@ -83,8 +111,31 @@ object HeroSubjectRanker {
             (lbl.contains(recentHeroLabel.lowercase()) || recentHeroLabel.lowercase().contains(lbl))
         ) 0.12f else 0f
 
+        // 6. Neural Aesthetic, Technical, Depth Pop & Leading Lines (v6.4.0)
+        val nimaAestheticWeight = candidate.nimaAesthetic?.let {
+            ((it - 4.8f) / 3.2f).coerceIn(-0.18f, 0.28f)
+        } ?: 0f
+
+        val nimaTechnicalWeight = candidate.nimaTechnical?.let {
+            ((it - 4.5f) / 3.5f).coerceIn(-0.16f, 0.18f)
+        } ?: 0f
+
+        val depthPopWeight = candidate.depthPop?.let {
+            (it - 0.15f).coerceIn(-0.08f, 0.22f)
+        } ?: 0f
+
+        val leadingLinesWeight = candidate.leadingLineBonus.coerceIn(0f, 1f) * 0.14f
+
+        // 7. DINOv2 Semantic Distinctiveness & FFNet-40S Outdoor Scene Bonus (v6.6.0)
+        val dinoWeight = candidate.semanticDistinctiveness?.let {
+            (it - 0.20f).coerceIn(-0.06f, 0.24f)
+        } ?: 0f
+        val sceneBonusWeight = candidate.sceneOutdoorBonus.coerceIn(0f, 0.14f)
+
         return (candidate.confidence.coerceIn(0f, 1f) * 0.45f) +
-            semanticWeight + proximityWeight + sizeWeight + focusWeight + stabilityWeight
+            semanticWeight + proximityWeight + sizeWeight + focusWeight + stabilityWeight +
+            nimaAestheticWeight + nimaTechnicalWeight + depthPopWeight + leadingLinesWeight +
+            dinoWeight + sceneBonusWeight
     }
 
     /** Fast normalized Laplacian focus-sharpness estimator inside a normalized bounding box (0..1). */

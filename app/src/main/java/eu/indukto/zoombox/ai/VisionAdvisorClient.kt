@@ -283,15 +283,14 @@ object VisionAdvisorClient {
             }
         }
 
-        // 2B. Neural Salient Object Segmentation via U2-Net-P LiteRT (v5.0.0):
-        // Runs during the 1-5s AI analysis stage to cleanly segment foreground hero silhouettes
-        // (indoor & outdoor) without relying on COCO-80 classes.
-        if (runNeuralSaliency && context != null && combined.count { !isBoringBackgroundSurface(it.label, it.box) } < 3) {
-            val u2Hero = U2NetSaliencyDetector.detectSalientHeroBox(context, aiBitmap)
-            if (u2Hero != null) {
-                val (u2Box, u2Conf) = u2Hero
+        // 2B. Multi-Blob Neural Salient Object Segmentation via U2-Net-P LiteRT (v6.4.0):
+        // Splits distinct foreground objects (cup, lamp, fan, decor) into separate bounding boxes
+        // using 80x80 connected-component clustering so COCO-80 blind spots are ranked individually.
+        if (runNeuralSaliency && context != null && combined.count { !isBoringBackgroundSurface(it.label, it.box) } < 5) {
+            val u2Heroes = U2NetSaliencyDetector.detectSalientHeroBoxes(context, aiBitmap, maxBoxes = 4)
+            for ((u2Box, u2Conf) in u2Heroes) {
                 val overlaps = combined.any {
-                    !isBoringBackgroundSurface(it.label, it.box) && computeBoxIoU(it.box, u2Box) >= 0.40f
+                    !isBoringBackgroundSurface(it.label, it.box) && computeBoxIoU(it.box, u2Box) >= 0.36f
                 }
                 if (!overlaps) {
                     combined.add(
@@ -366,7 +365,8 @@ object VisionAdvisorClient {
         }
 
         val recentHero = HybridAiFusionHub.getFreshOnlinePrior()?.heroLabel
-        return filtered.sortedByDescending { det ->
+        // Fast pre-rank pass (no heavy neural scorers yet) so neural reranking only runs on top 5
+        val preRanked = filtered.map { det ->
             val isBoring = isBoringBackgroundSurface(det.label, det.box)
             val tapBonus = if (focusX != null && focusY != null) {
                 val inside = focusX in det.box.left..det.box.right && focusY in det.box.top..det.box.bottom
@@ -375,7 +375,7 @@ object VisionAdvisorClient {
             } else 0f
             val learnedBias = AiLearningMemory.getOfflineSubjectMultiplier(context, det.label, det.box, currentYaw, currentPitch)
             val sharpness = runCatching { HeroSubjectRanker.estimateBoxSharpness(aiBitmap, det.box) }.getOrDefault(0.5f)
-            val v6HeroScore = HeroSubjectRanker.scoreCandidate(
+            val baseScore = HeroSubjectRanker.scoreCandidate(
                 candidate = HeroSubjectRanker.HeroCandidate(
                     label = det.label,
                     box = det.box,
@@ -388,8 +388,76 @@ object VisionAdvisorClient {
                 recentHeroLabel = recentHero
             )
             val boringPenalty = if (isBoring && tapBonus <= 0f) -1.80f else 0f
+            Triple(det, sharpness, (tapBonus + boringPenalty + baseScore) * learnedBias)
+        }.sortedByDescending { it.third }.take(5)
+
+        // 2C. Balanced Multi-Model Neural Ensemble Reranking (v6.4.0, ~1-1.5s on Exynos 1580):
+        // Runs DepthAnythingV2 & M-LSD once per scan, then NIMA Aesthetic + Technical per top-5 crop.
+        val depthMap = if (runNeuralSaliency && context != null && preRanked.size > 1) {
+            runCatching { DepthAnythingV2Estimator.estimateDepthMap(context, aiBitmap) }.getOrNull()
+        } else null
+        val mlsdLines = if (runNeuralSaliency && context != null && preRanked.size > 1) {
+            runCatching { MlsdLineDetector.detectLines(context, aiBitmap, scoreThreshold = 0.24f) }.getOrNull().orEmpty()
+        } else emptyList()
+        val dinoGrid = if (runNeuralSaliency && context != null && preRanked.size > 1) {
+            runCatching { DINOv2SemanticEngine.extractPatchGrid(context, aiBitmap) }.getOrNull()
+        } else null
+        val skySeg = if (runNeuralSaliency && context != null && preRanked.size > 1) {
+            runCatching { SkySceneSegmenter.analyzeScene(context, aiBitmap) }.getOrNull()
+        } else null
+
+        return preRanked.sortedByDescending { (det, sharpness, _) ->
+            val isBoring = isBoringBackgroundSurface(det.label, det.box)
+            val tapBonus = if (focusX != null && focusY != null) {
+                val inside = focusX in det.box.left..det.box.right && focusY in det.box.top..det.box.bottom
+                val dist = abs(det.box.centerX - focusX) + abs(det.box.centerY - focusY)
+                (if (inside) 2.2f else 0f) - dist * 1.4f
+            } else 0f
+            val learnedBias = AiLearningMemory.getOfflineSubjectMultiplier(context, det.label, det.box, currentYaw, currentPitch)
+            val nimaAes = if (runNeuralSaliency && context != null) {
+                runCatching { NimaAestheticScorer.scoreCrop(context, aiBitmap, det.box) }.getOrNull()
+            } else null
+            val nimaTech = if (runNeuralSaliency && context != null) {
+                runCatching { NimaTechnicalScorer.scoreCrop(context, aiBitmap, det.box) }.getOrNull()
+            } else null
+            val depthPop = depthMap?.let {
+                runCatching { DepthAnythingV2Estimator.computeForegroundPop(it, det.box) }.getOrNull()
+            }
+            val leadingBonus = if (mlsdLines.isNotEmpty()) {
+                computeLeadingLineBonusForBox(det.box, mlsdLines)
+            } else 0f
+            val dinoDist = dinoGrid?.let {
+                runCatching { DINOv2SemanticEngine.computeSemanticDistinctiveness(it, det.box) }.getOrNull()
+            }
+            val outdoorBonus = if (skySeg != null && skySeg.isOutdoorScene) {
+                val lblLow = det.label.lowercase()
+                if (lblLow.contains("siluet") || lblLow.contains("pohon") || lblLow.contains("gedung") ||
+                    lblLow.contains("tiang") || lblLow.contains("menara") || lblLow.contains("landmark")
+                ) {
+                    ((skySeg.architectureRatio + skySeg.vegetationRatio) * 0.25f).coerceIn(0f, 0.12f)
+                } else 0f
+            } else 0f
+            val v6HeroScore = HeroSubjectRanker.scoreCandidate(
+                candidate = HeroSubjectRanker.HeroCandidate(
+                    label = det.label,
+                    box = det.box,
+                    confidence = det.confidence,
+                    isPerson = det.isPerson,
+                    focusSharpness = sharpness,
+                    nimaAesthetic = nimaAes,
+                    nimaTechnical = nimaTech,
+                    depthPop = depthPop,
+                    leadingLineBonus = leadingBonus,
+                    semanticDistinctiveness = dinoDist,
+                    sceneOutdoorBonus = outdoorBonus
+                ),
+                focusX = focusX,
+                focusY = focusY,
+                recentHeroLabel = recentHero
+            )
+            val boringPenalty = if (isBoring && tapBonus <= 0f) -1.80f else 0f
             ((tapBonus + boringPenalty + v6HeroScore) * learnedBias)
-        }.take(4).mapIndexed { idx, det ->
+        }.map { it.first }.take(4).mapIndexed { idx, det ->
             // v6.2.0 MediaPipe Face (478pt) + Pose (33pt) Eye-Lock & Anti-Amputation Guard
             if (idx == 0 && det.isPerson) {
                 val prec = runCatching {
@@ -405,6 +473,42 @@ object VisionAdvisorClient {
                 runCatching { aiBitmap.recycle() }
             }
         }
+    }
+
+    /**
+     * Measures how strongly detected M-LSD straight lines converge toward or frame [box] (0..1).
+     * Pure geometric computation used by the v6.4.0 multi-model offline hero ranker.
+     */
+    private fun computeLeadingLineBonusForBox(
+        box: AiNormalizedBox,
+        segments: List<LineMathSolver.Segment>
+    ): Float {
+        if (segments.isEmpty()) return 0f
+        val cx = box.centerX
+        val cy = box.centerY
+        val pad = 0.08f
+        var hits = 0f
+        for (seg in segments) {
+            if (seg.length < 0.14f) continue
+            // Endpoint lands near or inside the padded hero box
+            val p0Near = seg.x0 in (box.left - pad)..(box.right + pad) &&
+                seg.y0 in (box.top - pad)..(box.bottom + pad)
+            val p1Near = seg.x1 in (box.left - pad)..(box.right + pad) &&
+                seg.y1 in (box.top - pad)..(box.bottom + pad)
+            if (p0Near || p1Near) {
+                hits += 0.35f
+                continue
+            }
+            // Ray distance from box center to infinite line through segment (if segment is outside)
+            val dx = seg.x1 - seg.x0
+            val dy = seg.y1 - seg.y0
+            val len = seg.length.coerceAtLeast(1e-4f)
+            val perpDist = abs(dy * cx - dx * cy + seg.x1 * seg.y0 - seg.y1 * seg.x0) / len
+            if (perpDist <= 0.10f) {
+                hits += 0.25f
+            }
+        }
+        return hits.coerceIn(0f, 1f)
     }
 
     /**

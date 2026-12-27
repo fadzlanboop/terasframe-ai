@@ -9,15 +9,28 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
+import kotlin.math.max
+import kotlin.math.min
 
 /**
  * LiteRT wrapper for Depth Anything V2 Small INT8 (`depth_anything_v2_small_wi8_afp32.tflite`, ~27.7 MB).
- * Safely degrades to unavailable (`isAvailable == false`) if optional model asset is not bundled.
+ * v6.4.0 adds reusable normalized [DepthMap] (86x65) + [computeForegroundPop] so depth inference
+ * runs once per AI scan and scores how cleanly each candidate stands out against its background.
+ * Safely degrades to unavailable (`null`) if optional model asset is not bundled.
  */
 object DepthAnythingV2Estimator {
     const val MODEL_ASSET = "depth_anything_v2_small_wi8_afp32.tflite"
     private const val INPUT_W = 686
     private const val INPUT_H = 518
+    private const val MAP_W = 86
+    private const val MAP_H = 65
+
+    /** Compact normalized depth map (0f = farthest background, 1f = nearest foreground). */
+    data class DepthMap(
+        val width: Int,
+        val height: Int,
+        val data: FloatArray
+    )
 
     @Volatile
     private var interpreter: Interpreter? = null
@@ -53,9 +66,12 @@ object DepthAnythingV2Estimator {
         }
     }
 
-    /** Returns normalized 0..1 depth stats (near, mid, far ratios) for 3-layer framing. */
+    /**
+     * Runs Depth Anything V2 once and returns a normalized compact [DepthMap] (86x65) where
+     * values are scaled to 0..1 (1 = nearest foreground, 0 = farthest background).
+     */
     @Synchronized
-    fun estimateLayerRatios(context: Context?, bitmap: Bitmap): FloatArray? {
+    fun estimateDepthMap(context: Context?, bitmap: Bitmap): DepthMap? {
         if (context == null || bitmap.isRecycled) return null
         val t0 = System.nanoTime()
         val interp = ensureInitialized(context) ?: return null
@@ -81,36 +97,95 @@ object DepthAnythingV2Estimator {
             val outBuf = ByteBuffer.allocateDirect(INPUT_H * INPUT_W * 4).order(ByteOrder.nativeOrder())
             interp.run(inBuf, outBuf)
             outBuf.rewind()
+
+            val grid = FloatArray(MAP_W * MAP_H)
             var minD = Float.MAX_VALUE
             var maxD = -Float.MAX_VALUE
-            val sampleStep = 16
-            val sampled = FloatArray((INPUT_H * INPUT_W) / sampleStep)
-            var idx = 0
-            var si = 0
-            while (idx < INPUT_H * INPUT_W && si < sampled.size) {
-                val d = outBuf.getFloat(idx * 4)
-                if (d < minD) minD = d
-                if (d > maxD) maxD = d
-                sampled[si++] = d
-                idx += sampleStep
-            }
-            val span = (maxD - minD).coerceAtLeast(1e-5f)
-            var near = 0; var mid = 0; var far = 0
-            for (i in 0 until si) {
-                val n = (sampled[i] - minD) / span
-                when {
-                    n >= 0.66f -> near++
-                    n >= 0.33f -> mid++
-                    else -> far++
+            for (my in 0 until MAP_H) {
+                val srcY = ((my + 0.5f) * INPUT_H / MAP_H).toInt().coerceIn(0, INPUT_H - 1)
+                val rowOff = srcY * INPUT_W
+                for (mx in 0 until MAP_W) {
+                    val srcX = ((mx + 0.5f) * INPUT_W / MAP_W).toInt().coerceIn(0, INPUT_W - 1)
+                    val d = outBuf.getFloat((rowOff + srcX) * 4)
+                    grid[my * MAP_W + mx] = d
+                    if (d < minD) minD = d
+                    if (d > maxD) maxD = d
                 }
             }
-            val tot = si.coerceAtLeast(1).toFloat()
+            val span = (maxD - minD).coerceAtLeast(1e-5f)
+            for (i in grid.indices) {
+                grid[i] = ((grid[i] - minD) / span).coerceIn(0f, 1f)
+            }
             AiTelemetryTracker.record("DepthAnythingV2", (System.nanoTime() - t0) / 1_000_000f)
-            floatArrayOf(near / tot, mid / tot, far / tot)
+            DepthMap(MAP_W, MAP_H, grid)
         } catch (_: Throwable) {
             null
         } finally {
             if (scaled !== bitmap) runCatching { scaled.recycle() }
         }
+    }
+
+    /**
+     * Computes foreground separation pop [0..1] for [box] by comparing mean depth inside [box]
+     * against mean depth in its surrounding padded ring (margin = 0.08 normalized).
+     * Higher values indicate a crisp subject standing cleanly in front of the background.
+     */
+    fun computeForegroundPop(depthMap: DepthMap, box: AiNormalizedBox): Float {
+        val mw = depthMap.width
+        val mh = depthMap.height
+        val data = depthMap.data
+        if (mw <= 0 || mh <= 0 || data.size < mw * mh) return 0f
+
+        val ix0 = (box.left * mw).toInt().coerceIn(0, mw - 1)
+        val ix1 = (box.right * mw).toInt().coerceIn(ix0, mw - 1)
+        val iy0 = (box.top * mh).toInt().coerceIn(0, mh - 1)
+        val iy1 = (box.bottom * mh).toInt().coerceIn(iy0, mh - 1)
+
+        val ox0 = ((box.left - 0.08f) * mw).toInt().coerceIn(0, mw - 1)
+        val ox1 = ((box.right + 0.08f) * mw).toInt().coerceIn(ox0, mw - 1)
+        val oy0 = ((box.top - 0.08f) * mh).toInt().coerceIn(0, mh - 1)
+        val oy1 = ((box.bottom + 0.08f) * mh).toInt().coerceIn(oy0, mh - 1)
+
+        var inSum = 0f
+        var inCnt = 0
+        var ringSum = 0f
+        var ringCnt = 0
+
+        for (y in oy0..oy1) {
+            val row = y * mw
+            val inY = y in iy0..iy1
+            for (x in ox0..ox1) {
+                val d = data[row + x]
+                if (inY && x in ix0..ix1) {
+                    inSum += d
+                    inCnt++
+                } else {
+                    ringSum += d
+                    ringCnt++
+                }
+            }
+        }
+        if (inCnt == 0 || ringCnt == 0) return 0f
+        val diff = (inSum / inCnt) - (ringSum / ringCnt)
+        // Map typical separation [-0.15..+0.45] smoothly to [0..1]
+        return ((diff + 0.08f) / 0.45f).coerceIn(0f, 1f)
+    }
+
+    /** Returns normalized 0..1 depth stats (near, mid, far ratios) for 3-layer framing. */
+    @Synchronized
+    fun estimateLayerRatios(context: Context?, bitmap: Bitmap): FloatArray? {
+        val map = estimateDepthMap(context, bitmap) ?: return null
+        var near = 0
+        var mid = 0
+        var far = 0
+        for (n in map.data) {
+            when {
+                n >= 0.66f -> near++
+                n >= 0.33f -> mid++
+                else -> far++
+            }
+        }
+        val tot = map.data.size.coerceAtLeast(1).toFloat()
+        return floatArrayOf(near / tot, mid / tot, far / tot)
     }
 }

@@ -23,7 +23,7 @@ import kotlin.math.min
  * 1. `assets/face_landmarks_detector.tflite` (2.44 MB)
  *    - Input:  `[1, 256, 256, 3]` FLOAT32 (`0..1` RGB)
  *    - Output: dynamically bound by tensor element count (`1434` = 478x3 landmarks, `1` = presence)
- * 2. `assets/pose_landmarks_detector.tflite` (2.69 MB)
+ * 2. `assets/pose_landmarks_detector.tflite` (26.42 MB, MediaPipe PoseLandmarker Heavy FP16)
  *    - Input:  `[1, 256, 256, 3]` FLOAT32 (`0..1` RGB)
  *    - Output: dynamically bound by tensor element count (`195` = 39x5 keypoints, `1` = presence)
  *
@@ -32,7 +32,18 @@ import kotlin.math.min
  */
 object FacePosePrecisionEngine {
     private const val FACE_MODEL = "face_landmarks_detector.tflite"
+    private const val BLENDSHAPES_MODEL = "face_blendshapes.tflite"
     private const val POSE_MODEL = "pose_landmarks_detector.tflite"
+    // Official MediaPipe 146 canonical landmark indices for face_blendshapes.tflite ([1, 146, 2] -> [52])
+    private val BLENDSHAPE_LANDMARK_INDICES = intArrayOf(
+        0, 1, 4, 5, 6, 7, 8, 10, 13, 14, 17, 21, 33, 37, 39, 40, 46, 52, 53, 54, 55, 58, 61, 63, 65, 66,
+        67, 70, 78, 80, 81, 82, 84, 87, 88, 91, 93, 95, 103, 105, 107, 109, 127, 132, 133, 136, 144, 145,
+        146, 148, 149, 150, 152, 153, 154, 155, 157, 158, 159, 160, 161, 162, 163, 168, 172, 173, 176, 178,
+        181, 185, 191, 195, 197, 234, 246, 249, 251, 263, 267, 269, 270, 276, 282, 283, 284, 285, 288, 291,
+        293, 295, 296, 297, 300, 308, 310, 311, 312, 314, 317, 318, 321, 323, 324, 332, 334, 336, 338, 356,
+        361, 362, 365, 373, 374, 375, 377, 378, 379, 380, 381, 382, 384, 385, 386, 387, 388, 389, 390, 397,
+        398, 400, 402, 405, 409, 415, 454, 466, 468, 469, 470, 471, 472, 473, 474, 475, 476, 477
+    )
     private const val INPUT_SIZE = 256
     private const val MIN_INFERENCE_INTERVAL_MS = 450L
 
@@ -55,12 +66,16 @@ object FacePosePrecisionEngine {
         val isBlinking: Boolean,
         val hasPose: Boolean,
         val visibleJointYs: List<Float>,
-        val posePresence: Float
+        val posePresence: Float,
+        val smileScore: Float = 0f,
+        val blendshapeBlinkScore: Float = 0f
     )
 
     @Volatile private var faceInterpreter: Interpreter? = null
+    @Volatile private var blendshapesInterpreter: Interpreter? = null
     @Volatile private var poseInterpreter: Interpreter? = null
     @Volatile private var faceDisabled = false
+    @Volatile private var blendshapesDisabled = false
     @Volatile private var poseDisabled = false
 
     private var inputBuf: ByteBuffer? = null
@@ -123,6 +138,23 @@ object FacePosePrecisionEngine {
             interp
         } catch (_: Throwable) {
             faceDisabled = true
+            null
+        }
+    }
+
+    @Synchronized
+    private fun ensureBlendshapes(context: Context): Interpreter? {
+        if (blendshapesDisabled) return null
+        blendshapesInterpreter?.let { return it }
+        return try {
+            val opts = Interpreter.Options().apply {
+                setNumThreads(2)
+                setUseXNNPACK(true)
+            }
+            Interpreter(loadModelMapped(context.applicationContext, BLENDSHAPES_MODEL), opts)
+                .also { blendshapesInterpreter = it }
+        } catch (_: Throwable) {
+            blendshapesDisabled = true
             null
         }
     }
@@ -217,6 +249,8 @@ object FacePosePrecisionEngine {
             var eyeY = 0.33f
             var ear = 0.28f
             var isBlinking = false
+            var smileScore = 0f
+            var bsBlinkScore = 0f
 
             ensureFace(context)?.let { faceInterp ->
                 val outMap = faceOutMap ?: return@let
@@ -247,7 +281,30 @@ object FacePosePrecisionEngine {
                         val rH = hypot(lx(RIGHT_EYE_TOP) - lx(RIGHT_EYE_BOTTOM), ly(RIGHT_EYE_TOP) - ly(RIGHT_EYE_BOTTOM))
 
                         ear = ((lH / lW) + (rH / rW)) * 0.5f
-                        isBlinking = ear < 0.16f
+                        ensureBlendshapes(context)?.let { bsInterp ->
+                            runCatching {
+                                val bsIn = ByteBuffer.allocateDirect(146 * 2 * 4).order(ByteOrder.nativeOrder())
+                                for (lmIndex in BLENDSHAPE_LANDMARK_INDICES) {
+                                    bsIn.putFloat(coords[lmIndex * 3])
+                                    bsIn.putFloat(coords[lmIndex * 3 + 1])
+                                }
+                                bsIn.rewind()
+                                val bsOut = ByteBuffer.allocateDirect(52 * 4).order(ByteOrder.nativeOrder())
+                                bsInterp.run(bsIn, bsOut)
+                                bsOut.rewind()
+                                val scores = FloatArray(52)
+                                bsOut.asFloatBuffer().get(scores)
+                                val bL = scores[9]; val bR = scores[10]
+                                val sL = scores[44]; val sR = scores[45]
+                                if (!bL.isNaN() && !bR.isNaN()) {
+                                    bsBlinkScore = ((bL + bR) * 0.5f).coerceIn(0f, 1f)
+                                }
+                                if (!sL.isNaN() && !sR.isNaN()) {
+                                    smileScore = ((sL + sR) * 0.5f).coerceIn(0f, 1f)
+                                }
+                            }
+                        }
+                        isBlinking = (ear < 0.16f) || (bsBlinkScore >= 0.55f)
                         eyeX = (roiLeft + ((lCx + rCx) * 0.5f) * (roiRight - roiLeft)).coerceIn(0f, 1f)
                         eyeY = (roiTop + ((lCy + rCy) * 0.5f) * (roiBottom - roiTop)).coerceIn(0f, 1f)
                         hasFace = true
@@ -301,7 +358,9 @@ object FacePosePrecisionEngine {
                 isBlinking = isBlinking,
                 hasPose = hasPose,
                 visibleJointYs = jointYs,
-                posePresence = posePresence
+                posePresence = posePresence,
+                smileScore = smileScore,
+                blendshapeBlinkScore = bsBlinkScore
             )
             cachedResult = res
             res

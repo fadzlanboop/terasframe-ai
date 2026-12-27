@@ -18,9 +18,10 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * On-Device YOLO11n INT8 Detector powered by Google LiteRT + XNNPACK (v3.8.0).
+ * On-Device YOLO11m INT8 Detector powered by Google LiteRT + XNNPACK (v6.4.0).
  *
- * Bundled model: `assets/yolo11n_int8.tflite` (4.4 MB Arm-optimized INT8 YOLO11n, COCO 80 classes).
+ * Primary bundled model: `assets/yolo11m_int8.tflite` (20 MB Arm-optimized INT8 YOLO11m, COCO 80 classes)
+ * with automatic fallback to `assets/yolo11n_int8.tflite` on GLOBAL_LOW_RAM devices.
  * Excels at detecting distant / fast-moving people, vehicles (motorcycles, cars, bicycles, buses),
  * animals, and sports objects at 640x640 letterboxed resolution.
  *
