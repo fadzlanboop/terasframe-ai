@@ -3218,13 +3218,14 @@ fun CameraActiveScreen(
             currentHwZoomRef.floatValue = 1.0f
         }
         LaunchedEffect(aiFramingState.stage, aiFramingState.showBoxOverlay, aiFramingState.autoZoomEnabled, activeCamera, isFrontCamera, selectedLensRole) {
-            val camCtrl = activeCamera?.cameraControl ?: return@LaunchedEffect
+            val cam = activeCamera ?: return@LaunchedEffect
+            val camCtrl = cam.cameraControl
             if (isFrontCamera) {
                 currentHwZoomRef.floatValue = 1.0f
                 isZoomingOutAfterAi = false
                 return@LaunchedEffect
             }
-            val maxHw = activeCamera.cameraInfo.zoomState.value?.maxZoomRatio?.coerceAtLeast(1.0f) ?: 1.0f
+            val maxHw = cam.cameraInfo.zoomState.value?.maxZoomRatio?.coerceAtLeast(1.0f) ?: 1.0f
             val isAiLockedZoom = aiFramingState.stage == AiFlowStage.LOCKED &&
                 aiFramingState.showBoxOverlay &&
                 aiFramingState.autoZoomEnabled
