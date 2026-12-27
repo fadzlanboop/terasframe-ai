@@ -12,9 +12,9 @@ android {
     applicationId = "com.terasframe.camera"
     minSdk = 29
     targetSdk = 36
-    val appVersionBase = "8.3.1"
+    val appVersionBase = "8.3.3"
     val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
-    versionCode = 80301 + ciRunNumber
+    versionCode = 80303 + ciRunNumber
     versionName = if (ciRunNumber > 0) "$appVersionBase-b$ciRunNumber" else appVersionBase
     ndk {
       // Drop x86/x86_64 PC-emulator binaries while keeping both 64-bit & 32-bit real Android phones
@@ -28,7 +28,7 @@ android {
   // keystore file plus both passwords are actually present.
   signingConfigs {
     create("release") {
-      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/signing/zoombox-release.jks"
+      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/signing/terasframe-release.jks"
       storeFile = file(keystorePath)
       storePassword = System.getenv("STORE_PASSWORD")
       keyAlias = System.getenv("KEY_ALIAS") ?: "upload"
@@ -42,7 +42,7 @@ android {
       isMinifyEnabled = true
       isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/signing/zoombox-release.jks"
+      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/signing/terasframe-release.jks"
       val hasReleaseKey = !System.getenv("STORE_PASSWORD").isNullOrEmpty()
         && !System.getenv("KEY_PASSWORD").isNullOrEmpty()
         && file(keystorePath).exists()

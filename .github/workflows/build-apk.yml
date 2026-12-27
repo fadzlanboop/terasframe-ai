@@ -71,25 +71,24 @@ jobs:
       - name: Prepare Persistent Release Signing Keystore
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
           mkdir -p signing
-          if [ -n "$RELEASE_KEYSTORE_BASE64" ]; then
-            echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > signing/zoombox-release.jks
-            echo "Using persistent keystore from GitHub Secrets."
-          elif [ -f signing/zoombox-release.jks ]; then
-            echo "Using persistent repository keystore (signing/zoombox-release.jks) for seamless in-place APK updates."
-          else
-            echo "ERROR: Persistent keystore signing/zoombox-release.jks is missing!" >&2
+          if [ -z "$RELEASE_KEYSTORE_BASE64" ] || [ -z "$STORE_PASSWORD" ]; then
+            echo "ERROR: GitHub Secrets (RELEASE_KEYSTORE_BASE64 / STORE_PASSWORD) belum diatur!" >&2
             exit 1
           fi
-          keytool -list -keystore signing/zoombox-release.jks -storepass "${STORE_PASSWORD:-zoombox123}" -alias "${KEY_ALIAS:-upload}" | grep -E "Alias|SHA-256|SHA256" || true
+          echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > signing/terasframe-release.jks
+          echo "Using secure signing keystore from GitHub Secrets."
+          keytool -list -keystore signing/terasframe-release.jks -storepass "$STORE_PASSWORD" -alias "${KEY_ALIAS:-upload}" | grep -E "Alias|SHA-256|SHA256" || true
 
       - name: Build Optimized Release APK
         env:
-          KEYSTORE_PATH: ${{ github.workspace }}/signing/zoombox-release.jks
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || 'zoombox123' }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'upload' }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'zoombox123' }}
+          KEYSTORE_PATH: ${{ github.workspace }}/signing/terasframe-release.jks
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: ./gradlew :app:assembleRelease --build-cache --parallel --no-daemon --stacktrace
 
       - name: Prepare Direct-Download APK Filename

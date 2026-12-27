@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "ZoomBox Camera"
+rootProject.name = "TerasFrame"
 
 include(":app")

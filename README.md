@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/terasframe-logo.png" width="128" alt="TerasFrame AI Camera Logo" />
+</p>
+
 <div align="center">
 
 # TerasFrame AI Camera
