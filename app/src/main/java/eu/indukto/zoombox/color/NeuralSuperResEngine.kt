@@ -12,23 +12,26 @@ import java.nio.channels.FileChannel
 import kotlin.math.min
 
 /**
- * v6.5.0 On-Device Neural Super-Resolution Engine powered by Qualcomm AI Hub Real-ESRGAN-x4plus.
+ * v8.0.0 On-Device Neural Natural Denoise & Detail Engine.
  *
- * Primary bundled model: `assets/realesrgan_x4plus.tflite` (63.93 MB, Universal TFLite FLOAT32).
- * - Input:  `[1, 128, 128, 3]` FLOAT32 (`0..1` RGB)
- * - Output: `[1, 512, 512, 3]` FLOAT32 (`0..1` RGB, 4x flagship neural super-resolution)
- *
- * Thread-safe (`@Synchronized`) with strict `try/finally` native Bitmap cleanup to prevent
- * leaks or OOM under rapid burst shooting on Samsung Galaxy A56.
+ * Primary flagship model: `assets/nafnet_sidd_width32_fp16.tflite` (62.5 MB, NAFNet-SIDD-width32)
+ *   -> Natural photographic denoising & sharpening without over-sharpened painterly skin/foliage.
+ *   -> Dynamically inspects input/output tensor shape (`NHWC` or `NCHW`, any tile resolution).
+ * Automatic fallback: `assets/realesrgan_x4plus.tflite` (63.93 MB) if NAFNet is not yet synced.
  */
 object NeuralSuperResEngine {
-    private const val MODEL_ASSET = "realesrgan_x4plus.tflite"
-    private const val IN_SIZE = 128
-    private const val OUT_SIZE = 512
+    private const val NAFNET_ASSET = "nafnet_sidd_width32_fp16.tflite"
+    private const val ESRGAN_ASSET = "realesrgan_x4plus.tflite"
 
     @Volatile private var interpreter: Interpreter? = null
+    @Volatile private var activeModelName: String = ""
     @Volatile private var disabled = false
 
+    private var inH = 128
+    private var inW = 128
+    private var outH = 512
+    private var outW = 512
+    private var isNchw = false
     private var inputBuf: ByteBuffer? = null
     private var outputBuf: ByteBuffer? = null
 
@@ -43,55 +46,95 @@ object NeuralSuperResEngine {
     private fun ensureInitialized(context: Context): Interpreter? {
         if (disabled) return null
         interpreter?.let { return it }
-        return try {
-            val opts = Interpreter.Options().apply {
-                setNumThreads(4)
-                setUseXNNPACK(true)
+        val appCtx = context.applicationContext
+        val candidates = listOf(NAFNET_ASSET, ESRGAN_ASSET)
+        for (assetName in candidates) {
+            try {
+                val opts = Interpreter.Options().apply {
+                    setNumThreads(4)
+                    setUseXNNPACK(true)
+                }
+                val interp = Interpreter(loadModelMapped(appCtx, assetName), opts)
+                val inShape = interp.getInputTensor(0).shape()
+                val outShape = interp.getOutputTensor(0).shape()
+                if (inShape.size == 4 && outShape.size == 4) {
+                    if (inShape[1] == 3 && inShape[3] != 3) {
+                        isNchw = true
+                        inH = inShape[2].coerceAtLeast(64)
+                        inW = inShape[3].coerceAtLeast(64)
+                        outH = outShape[2].coerceAtLeast(64)
+                        outW = outShape[3].coerceAtLeast(64)
+                    } else {
+                        isNchw = false
+                        inH = inShape[1].coerceAtLeast(64)
+                        inW = inShape[2].coerceAtLeast(64)
+                        outH = outShape[1].coerceAtLeast(64)
+                        outW = outShape[2].coerceAtLeast(64)
+                    }
+                }
+                inputBuf = ByteBuffer.allocateDirect(1 * inH * inW * 3 * 4).order(ByteOrder.nativeOrder())
+                outputBuf = ByteBuffer.allocateDirect(1 * outH * outW * 3 * 4).order(ByteOrder.nativeOrder())
+                interpreter = interp
+                activeModelName = assetName
+                return interp
+            } catch (_: Throwable) {
+                // Try next candidate
             }
-            val interp = Interpreter(loadModelMapped(context.applicationContext, MODEL_ASSET), opts)
-            inputBuf = ByteBuffer.allocateDirect(1 * IN_SIZE * IN_SIZE * 3 * 4).order(ByteOrder.nativeOrder())
-            outputBuf = ByteBuffer.allocateDirect(1 * OUT_SIZE * OUT_SIZE * 3 * 4).order(ByteOrder.nativeOrder())
-            interpreter = interp
-            interp
-        } catch (_: Throwable) {
-            disabled = true
-            null
         }
+        disabled = true
+        return null
     }
 
     fun shouldEnhance(width: Int, height: Int, residualDigitalZoom: Float): Boolean {
         if (width < 128 || height < 128) return false
-        return residualDigitalZoom >= 1.5f || min(width, height) <= 1600
+        return residualDigitalZoom >= 1.35f || min(width, height) <= 1800
     }
 
-    private fun runTileSr(interp: Interpreter, tile128: Bitmap): Bitmap? {
+    private fun runTile(interp: Interpreter, tileIn: Bitmap): Bitmap? {
         val inBuf = inputBuf ?: return null
         val outBuf = outputBuf ?: return null
-        val px = IntArray(IN_SIZE * IN_SIZE)
-        tile128.getPixels(px, 0, IN_SIZE, 0, 0, IN_SIZE, IN_SIZE)
+        val px = IntArray(inW * inH)
+        tileIn.getPixels(px, 0, inW, 0, 0, inW, inH)
         inBuf.rewind()
-        for (c in px) {
-            inBuf.putFloat(Color.red(c) / 255f)
-            inBuf.putFloat(Color.green(c) / 255f)
-            inBuf.putFloat(Color.blue(c) / 255f)
+        if (isNchw) {
+            val plane = inW * inH
+            for (i in 0 until plane) inBuf.putFloat(Color.red(px[i]) / 255f)
+            for (i in 0 until plane) inBuf.putFloat(Color.green(px[i]) / 255f)
+            for (i in 0 until plane) inBuf.putFloat(Color.blue(px[i]) / 255f)
+        } else {
+            for (c in px) {
+                inBuf.putFloat(Color.red(c) / 255f)
+                inBuf.putFloat(Color.green(c) / 255f)
+                inBuf.putFloat(Color.blue(c) / 255f)
+            }
         }
         inBuf.rewind()
         outBuf.rewind()
         interp.run(inBuf, outBuf)
         outBuf.rewind()
 
-        val outFloats = FloatArray(OUT_SIZE * OUT_SIZE * 3)
+        val outFloats = FloatArray(outW * outH * 3)
         outBuf.asFloatBuffer().get(outFloats)
-        val outPx = IntArray(OUT_SIZE * OUT_SIZE)
-        var fi = 0
-        for (i in outPx.indices) {
-            val r = (outFloats[fi++] * 255f).toInt().coerceIn(0, 255)
-            val g = (outFloats[fi++] * 255f).toInt().coerceIn(0, 255)
-            val b = (outFloats[fi++] * 255f).toInt().coerceIn(0, 255)
-            outPx[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        val outPx = IntArray(outW * outH)
+        if (isNchw) {
+            val plane = outW * outH
+            for (i in 0 until plane) {
+                val r = (outFloats[i] * 255f).toInt().coerceIn(0, 255)
+                val g = (outFloats[plane + i] * 255f).toInt().coerceIn(0, 255)
+                val b = (outFloats[plane * 2 + i] * 255f).toInt().coerceIn(0, 255)
+                outPx[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        } else {
+            var fi = 0
+            for (i in outPx.indices) {
+                val r = (outFloats[fi++] * 255f).toInt().coerceIn(0, 255)
+                val g = (outFloats[fi++] * 255f).toInt().coerceIn(0, 255)
+                val b = (outFloats[fi++] * 255f).toInt().coerceIn(0, 255)
+                outPx[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
         }
-        val outBmp = Bitmap.createBitmap(OUT_SIZE, OUT_SIZE, Bitmap.Config.ARGB_8888)
-        outBmp.setPixels(outPx, 0, OUT_SIZE, 0, 0, OUT_SIZE, OUT_SIZE)
+        val outBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        outBmp.setPixels(outPx, 0, outW, 0, 0, outW, outH)
         return outBmp
     }
 
@@ -106,10 +149,10 @@ object NeuralSuperResEngine {
         val interp = ensureInitialized(context) ?: return bitmap
 
         val grid = 2
-        val detailMapW = OUT_SIZE * grid
-        val detailMapH = OUT_SIZE * grid
+        val detailMapW = outW * grid
+        val detailMapH = outH * grid
         var srFull: Bitmap? = null
-        var base1024: Bitmap? = null
+        var baseMap: Bitmap? = null
 
         return try {
             srFull = Bitmap.createBitmap(detailMapW, detailMapH, Bitmap.Config.ARGB_8888)
@@ -123,31 +166,37 @@ object NeuralSuperResEngine {
                     val sw = if (gx == grid - 1) bitmap.width - sx else halfW
                     val sh = if (gy == grid - 1) bitmap.height - sy else halfH
                     var patch: Bitmap? = null
-                    var tile128: Bitmap? = null
-                    var sr512: Bitmap? = null
+                    var tileIn: Bitmap? = null
+                    var tileOut: Bitmap? = null
                     try {
                         patch = Bitmap.createBitmap(bitmap, sx, sy, sw, sh)
-                        tile128 = Bitmap.createScaledBitmap(patch, IN_SIZE, IN_SIZE, true)
-                        sr512 = runTileSr(interp, tile128)
-                        if (sr512 != null) {
-                            val tilePx = IntArray(OUT_SIZE * OUT_SIZE)
-                            sr512.getPixels(tilePx, 0, OUT_SIZE, 0, 0, OUT_SIZE, OUT_SIZE)
-                            srFull.setPixels(tilePx, 0, OUT_SIZE, gx * OUT_SIZE, gy * OUT_SIZE, OUT_SIZE, OUT_SIZE)
+                        tileIn = Bitmap.createScaledBitmap(patch, inW, inH, true)
+                        tileOut = runTile(interp, tileIn)
+                        if (tileOut != null) {
+                            val tilePx = IntArray(outW * outH)
+                            tileOut.getPixels(tilePx, 0, outW, 0, 0, outW, outH)
+                            srFull.setPixels(tilePx, 0, outW, gx * outW, gy * outH, outW, outH)
                         }
                     } finally {
-                        if (sr512 != null && !sr512.isRecycled) sr512.recycle()
-                        if (tile128 != null && tile128 !== patch && !tile128.isRecycled) tile128.recycle()
+                        if (tileOut != null && !tileOut.isRecycled) tileOut.recycle()
+                        if (tileIn != null && tileIn !== patch && !tileIn.isRecycled) tileIn.recycle()
                         if (patch != null && patch !== bitmap && !patch.isRecycled) patch.recycle()
                     }
                 }
             }
 
-            base1024 = Bitmap.createScaledBitmap(bitmap, detailMapW, detailMapH, true)
+            baseMap = Bitmap.createScaledBitmap(bitmap, detailMapW, detailMapH, true)
             val w = bitmap.width
             val h = bitmap.height
             val out = if (bitmap.isMutable) bitmap else bitmap.copy(Bitmap.Config.ARGB_8888, true)
 
-            val strength = if (residualDigitalZoom >= 2.5f) 0.65f else 0.48f
+            val isNafNet = activeModelName == NAFNET_ASSET
+            val strength = if (isNafNet) {
+                if (residualDigitalZoom >= 2.2f) 0.68f else 0.54f
+            } else {
+                if (residualDigitalZoom >= 2.5f) 0.65f else 0.48f
+            }
+            val clampDelta = if (isNafNet) 26 else 22
             val rowOut = IntArray(w)
             val srRow = IntArray(detailMapW)
             val baseRow = IntArray(detailMapW)
@@ -156,15 +205,15 @@ object NeuralSuperResEngine {
                 val dy = ((y * detailMapH) / h).coerceIn(0, detailMapH - 1)
                 out.getPixels(rowOut, 0, w, 0, y, w, 1)
                 srFull.getPixels(srRow, 0, detailMapW, 0, dy, detailMapW, 1)
-                base1024.getPixels(baseRow, 0, detailMapW, 0, dy, detailMapW, 1)
+                baseMap.getPixels(baseRow, 0, detailMapW, 0, dy, detailMapW, 1)
                 for (x in 0 until w) {
                     val dx = ((x * detailMapW) / w).coerceIn(0, detailMapW - 1)
                     val srPx = srRow[dx]
                     val bsPx = baseRow[dx]
                     val orig = rowOut[x]
-                    val dr = (((srPx ushr 16) and 0xFF) - ((bsPx ushr 16) and 0xFF)).coerceIn(-22, 22)
-                    val dg = (((srPx ushr 8) and 0xFF) - ((bsPx ushr 8) and 0xFF)).coerceIn(-22, 22)
-                    val db = ((srPx and 0xFF) - (bsPx and 0xFF)).coerceIn(-22, 22)
+                    val dr = (((srPx ushr 16) and 0xFF) - ((bsPx ushr 16) and 0xFF)).coerceIn(-clampDelta, clampDelta)
+                    val dg = (((srPx ushr 8) and 0xFF) - ((bsPx ushr 8) and 0xFF)).coerceIn(-clampDelta, clampDelta)
+                    val db = ((srPx and 0xFF) - (bsPx and 0xFF)).coerceIn(-clampDelta, clampDelta)
                     val nr = (((orig ushr 16) and 0xFF) + (dr * strength).toInt()).coerceIn(0, 255)
                     val ng = (((orig ushr 8) and 0xFF) + (dg * strength).toInt()).coerceIn(0, 255)
                     val nb = ((orig and 0xFF) + (db * strength).toInt()).coerceIn(0, 255)
@@ -177,7 +226,7 @@ object NeuralSuperResEngine {
             bitmap
         } finally {
             if (srFull != null && !srFull.isRecycled) srFull.recycle()
-            if (base1024 != null && base1024 !== bitmap && !base1024.isRecycled) base1024.recycle()
+            if (baseMap != null && baseMap !== bitmap && !baseMap.isRecycled) baseMap.recycle()
         }
     }
 }

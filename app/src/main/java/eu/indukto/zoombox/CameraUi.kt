@@ -170,6 +170,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.ClipOp
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.Path
@@ -2931,15 +2932,27 @@ fun CameraActiveScreen(
             }
             if (aiFramingState.autoZoomEnabled && !isFrontCamera) {
                 val teleThresh = (hardwareProfile.opticalTeleZoomRatio ?: 3.0f) * 0.90f
-                val shouldAutoRebindTele = selectedLensRole == LensRole.PRIMARY &&
-                    autoSwitchTelephoto &&
-                    hardwareProfile.hasOpticalTelephoto &&
-                    !hardwareProfile.preferLogicalMultiCamOpticalZoom &&
-                    cur.suggestedZoom >= teleThresh
-                if (shouldAutoRebindTele) {
-                    runCatching { viewModel.selectLensRole(LensRole.TELE, 1.0f) }
+                val isUltraWideActive = selectedLensRole == LensRole.ULTRA_WIDE
+                if (isUltraWideActive && cur.suggestedZoom >= 1.25f) {
+                    // v8.1.0 Seamless Ultrawide (0.5x) -> Primary (1x..5x) handoff:
+                    // Compute true 1x-equivalent zoom from ultrawide FoV ratio (~13.4mm / 23mm = 0.58f)
+                    // so small boxes on 0.5x cleanly switch to sharp Primary 1x/2x/3x/5x instead of cropping 0.5x!
+                    val uwMm = viewModel.lensCatalogResult?.ultraWide?.equivFocalMm ?: 13.4f
+                    val primMm = viewModel.lensCatalogResult?.primary?.equivFocalMm ?: 23.0f
+                    val fovRatio = (uwMm / primMm).coerceIn(0.45f, 0.72f)
+                    val effectivePrimaryZ = (cur.suggestedZoom * fovRatio).coerceIn(1.0f, 5.0f)
+                    runCatching { viewModel.selectLensRole(LensRole.PRIMARY, effectivePrimaryZ) }
                 } else {
-                    runCatching { viewModel.setZoom(cur.suggestedZoom.coerceIn(1.25f, 5f)) }
+                    val shouldAutoRebindTele = selectedLensRole == LensRole.PRIMARY &&
+                        autoSwitchTelephoto &&
+                        hardwareProfile.hasOpticalTelephoto &&
+                        !hardwareProfile.preferLogicalMultiCamOpticalZoom &&
+                        cur.suggestedZoom >= teleThresh
+                    if (shouldAutoRebindTele) {
+                        runCatching { viewModel.selectLensRole(LensRole.TELE, 1.0f) }
+                    } else {
+                        runCatching { viewModel.setZoom(cur.suggestedZoom.coerceIn(1.25f, 5f)) }
+                    }
                 }
             }
             if (aiFramingState.autoZoomEnabled && kotlin.math.abs(cur.suggestedEv) >= 0.2f) {
@@ -3264,23 +3277,24 @@ fun CameraActiveScreen(
                         // Hold 1.0x for 1100ms while Phase 1 (620ms orb-to-crop bloom) + Phase 2 (480ms hold) play cleanly
                         kotlinx.coroutines.delay(1100L)
                     }
-                    // Smooth iPhone-style 120Hz VSync zoom-in/out: 680ms on initial AI lock, 380ms on focal switch (17mm/20mm/48mm/62mm)
-                    val durationNs = if (isInitialLockIn) 680_000_000L else 380_000_000L
+                    // v8.1.0 Silky 60Hz Exponential Zoom with Camera2 HAL IPC pacing (zero Exynos Binder queue stutter!)
+                    val durationNs = if (isInitialLockIn) 560_000_000L else 340_000_000L
                     val startNs = withFrameNanos { it }
+                    var lastHalPushNs = 0L
+                    var lastSentZ = startZ
+                    val ratio = (targetZ / startZ.coerceAtLeast(1.0f)).toDouble()
                     while (true) {
                         val nowNs = withFrameNanos { it }
                         val t = ((nowNs - startNs).toFloat() / durationNs.toFloat()).coerceIn(0f, 1f)
-                        val eased = if (t < 0.35f) {
-                            val u = t / 0.35f
-                            0.28f * u * u * u
-                        } else {
-                            val u = (t - 0.35f) / 0.65f
-                            val inv = 1f - u
-                            0.28f + 0.72f * (1f - inv * inv * inv)
-                        }
-                        val z = (startZ + (targetZ - startZ) * eased).coerceIn(1.0f, maxHw)
+                        // Smooth cubic S-curve ease-in-out
+                        val eased = if (t < 0.5f) 4f * t * t * t else 1f - (-2f * t + 2f) * (-2f * t + 2f) * (-2f * t + 2f) / 2f
+                        val z = (startZ * Math.pow(ratio, eased.toDouble()).toFloat()).coerceIn(1.0f, maxHw)
                         currentHwZoomRef.floatValue = z
-                        runCatching { camCtrl.setZoomRatio(z) }
+                        if (nowNs - lastHalPushNs >= 16_000_000L && kotlin.math.abs(z - lastSentZ) >= 0.004f) {
+                            lastHalPushNs = nowNs
+                            lastSentZ = z
+                            runCatching { camCtrl.setZoomRatio(z) }
+                        }
                         if (t >= 1f) break
                     }
                     currentHwZoomRef.floatValue = targetZ
@@ -3290,16 +3304,23 @@ fun CameraActiveScreen(
                 // Smooth AI zoom-out back to 1.0x when leaving LOCKED stage, then drive silky manual zoom transitions!
                 val startZAfterAi = currentHwZoomRef.floatValue
                 if (isZoomingOutAfterAi && startZAfterAi > 1.01f) {
-                    val outDurationNs = 520_000_000L
+                    val outDurationNs = 440_000_000L
                     val startNs = withFrameNanos { it }
+                    var lastHalPushNs = 0L
+                    var lastSentZ = startZAfterAi
+                    val ratio = (1.0f / startZAfterAi.coerceAtLeast(1.0f)).toDouble()
                     while (true) {
                         val nowNs = withFrameNanos { it }
                         val t = ((nowNs - startNs).toFloat() / outDurationNs.toFloat()).coerceIn(0f, 1f)
                         val inv = 1f - t
-                        val eased = 1f - inv * inv * inv * inv
-                        val z = (startZAfterAi + (1.0f - startZAfterAi) * eased).coerceAtLeast(1.0f)
+                        val eased = 1f - inv * inv * inv
+                        val z = (startZAfterAi * Math.pow(ratio, eased.toDouble()).toFloat()).coerceAtLeast(1.0f)
                         currentHwZoomRef.floatValue = z
-                        runCatching { camCtrl.setZoomRatio(z) }
+                        if (nowNs - lastHalPushNs >= 16_000_000L && kotlin.math.abs(z - lastSentZ) >= 0.004f) {
+                            lastHalPushNs = nowNs
+                            lastSentZ = z
+                            runCatching { camCtrl.setZoomRatio(z) }
+                        }
                         if (t >= 1f) break
                     }
                     currentHwZoomRef.floatValue = 1.0f
@@ -3412,6 +3433,53 @@ fun CameraActiveScreen(
             if (manualZoomFreezeCover != null) {
                 kotlinx.coroutines.delay(2200L)
                 manualZoomFreezeCover = null
+            }
+        }
+        // v8.2.0 Flagship 60 FPS Optical Zoom-Morph Lens Transition (0.5x Ultrawide <-> 1x Primary <-> Tele)
+        // Eliminates the hard cut / black blink on Samsung Galaxy A56 when CameraX rebinds physical lenses.
+        var prevLensRoleForMorph by remember { mutableStateOf(selectedLensRole) }
+        var lensMorphCover by remember { mutableStateOf<ImageBitmap?>(null) }
+        val lensMorphScale = remember { androidx.compose.animation.core.Animatable(1.0f) }
+        val lensMorphAlpha = remember { androidx.compose.animation.core.Animatable(0.0f) }
+        LaunchedEffect(selectedLensRole, isFrontCamera) {
+            val prevRole = prevLensRoleForMorph
+            prevLensRoleForMorph = selectedLensRole
+            if (isFrontCamera || prevRole == selectedLensRole) return@LaunchedEffect
+            val snap = runCatching { snapshotProviderRef.value?.invoke()?.asImageBitmap() }.getOrNull()
+            if (snap != null) {
+                val orderOf: (LensRole) -> Int = { r ->
+                    when (r) {
+                        LensRole.ULTRA_WIDE -> 0
+                        LensRole.PRIMARY -> 1
+                        LensRole.TELE -> 2
+                    }
+                }
+                val zoomingIn = orderOf(selectedLensRole) > orderOf(prevRole)
+                val targetScale = when {
+                    prevRole == LensRole.ULTRA_WIDE && selectedLensRole == LensRole.PRIMARY -> 1.62f
+                    prevRole == LensRole.PRIMARY && selectedLensRole == LensRole.ULTRA_WIDE -> 0.72f
+                    zoomingIn -> 1.48f
+                    else -> 0.76f
+                }
+                lensMorphCover = snap
+                lensMorphScale.snapTo(1.0f)
+                lensMorphAlpha.snapTo(1.0f)
+                lensMorphScale.animateTo(
+                    targetValue = targetScale,
+                    animationSpec = androidx.compose.animation.core.tween(
+                        durationMillis = 250,
+                        easing = androidx.compose.animation.core.FastOutSlowInEasing
+                    )
+                )
+                kotlinx.coroutines.delay(45L)
+                lensMorphAlpha.animateTo(
+                    targetValue = 0.0f,
+                    animationSpec = androidx.compose.animation.core.tween(
+                        durationMillis = 170,
+                        easing = androidx.compose.animation.core.LinearOutSlowInEasing
+                    )
+                )
+                lensMorphCover = null
             }
         }
 
@@ -3631,6 +3699,22 @@ fun CameraActiveScreen(
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        // Flagship 60 FPS GPU-accelerated lens-switch zoom-morph overlay (0.5x <-> 1x <-> Tele)
+        lensMorphCover?.let { morphBmp ->
+            androidx.compose.foundation.Image(
+                bitmap = morphBmp,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = lensMorphScale.value
+                        scaleY = lensMorphScale.value
+                        alpha = lensMorphAlpha.value
+                    }
             )
         }
 
@@ -4683,11 +4767,14 @@ fun CameraActiveScreen(
                     val isAiShotNow = aiFramingState.stage == AiFlowStage.LOCKED ||
                         aiFramingState.stage == AiFlowStage.ALIGN_CAMERA ||
                         aiFramingState.showBoxOverlay
-                    if (useHardwareZoom) {
+                    val alreadyAtTargetHwZoom = kotlin.math.abs(currentHwZoomRef.floatValue - appliedHwZoom) < 0.08f
+                    if (useHardwareZoom && alreadyAtTargetHwZoom) {
+                        // v8.1.0 Zero-jump manual/settled capture: hardware sensor is ALREADY at the user's exact zoom!
+                        // Fire shutter immediately without re-calling setZoomRatio or flashing a freeze cover.
+                        fireCapture(true)
+                    } else if (useHardwareZoom) {
                         // Engage true hardware in-sensor zoom + multi-frame ISP HDR right at shutter press
-                        // so 2x-5x shots capture FULL 12MP (4000x3000) hardware detail instead of a tiny 1MP crop!
-                        // For manual ZoomBox shots, freeze the live 1.0x preview underneath the white ZoomBox
-                        // so the viewfinder NEVER visibly zooms in/out while hardware capture runs silently.
+                        // only when hardware sensor is not yet at appliedHwZoom.
                         aiScope.launch {
                             if (!isAiShotNow) {
                                 val bmpSnapshot = runCatching { snapshotProviderRef.value?.invoke() }.getOrNull()

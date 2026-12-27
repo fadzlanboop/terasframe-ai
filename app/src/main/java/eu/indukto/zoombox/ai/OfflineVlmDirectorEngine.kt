@@ -8,9 +8,9 @@ import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -24,24 +24,24 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * v6.7.0 On-Demand Offline Multimodal Vision-Language Director (LiteRT-LM).
+ * v8.0.0 On-Demand Offline Multimodal Vision-Language Director (LiteRT-LM).
  *
- * Uses official un-gated Hugging Face model:
- *   `litert-community/SmolVLM2-500M` (`SmolVLM2-500M.litertlm`, ~346.3 MB / 363,085,824 bytes, Apache-2.0)
+ * Flagship model (ungated Apache-2.0 on Hugging Face):
+ *   `litert-community/InternVL3_5-2B` (`InternVL3_5-2B.litertlm`, ~1.62 GB, InternViT 448x448 + Qwen3-1.7B)
  *
- * The model file is NEVER bundled inside the APK or GitHub repo (keeping APK & CI fast).
- * Instead, the user downloads it once directly inside TerasFrame Settings (with HTTP Range resume),
- * or places it manually in `filesDir/vlm_models/` or `getExternalFilesDir(null)`.
- * Once installed, offline AI Guide automatically upgrades generic coaching text into real
- * image-grounded multimodal director advice with zero internet connection.
+ * Also stays backward-compatible with an already-installed `SmolVLM2-500M.litertlm` (~346 MB)
+ * until the user upgrades to InternVL3.5-2B in Settings.
  */
 object OfflineVlmDirectorEngine {
 
-    const val MODEL_FILENAME = "SmolVLM2-500M.litertlm"
+    const val MODEL_FILENAME = "InternVL3_5-2B.litertlm"
     const val MODEL_DOWNLOAD_URL =
-        "https://huggingface.co/litert-community/SmolVLM2-500M/resolve/main/SmolVLM2-500M.litertlm"
-    const val EXPECTED_MIN_BYTES = 340_000_000L
-    const val EXPECTED_TOTAL_BYTES = 363_085_824L
+        "https://huggingface.co/litert-community/InternVL3_5-2B/resolve/main/model.litertlm"
+    const val EXPECTED_MIN_BYTES = 1_480_000_000L
+    const val EXPECTED_TOTAL_BYTES = 1_739_000_000L
+
+    private const val LEGACY_SMOL_FILENAME = "SmolVLM2-500M.litertlm"
+    private const val LEGACY_SMOL_MIN_BYTES = 340_000_000L
 
     sealed class VlmDownloadState {
         data object NotInstalled : VlmDownloadState()
@@ -50,7 +50,7 @@ object OfflineVlmDirectorEngine {
             val downloadedMb: Int,
             val totalMb: Int
         ) : VlmDownloadState()
-        data class Ready(val sizeMb: Int) : VlmDownloadState()
+        data class Ready(val sizeMb: Int, val modelLabel: String = "InternVL3.5-2B") : VlmDownloadState()
         data class Error(val message: String) : VlmDownloadState()
     }
 
@@ -63,30 +63,48 @@ object OfflineVlmDirectorEngine {
     val state: StateFlow<VlmDownloadState> = _state.asStateFlow()
 
     @Volatile private var downloadJob: Job? = null
+    @Volatile private var idleUnloadJob: Job? = null
     @Volatile private var engine: Engine? = null
     @Volatile private var engineModelPath: String? = null
     @Volatile private var engineInitFailed = false
 
-    private fun internalModelFile(context: Context): File {
+    private fun internalModelFile(context: Context, filename: String = MODEL_FILENAME): File {
         val dir = File(context.applicationContext.filesDir, "vlm_models")
         if (!dir.exists()) dir.mkdirs()
-        return File(dir, MODEL_FILENAME)
+        return File(dir, filename)
     }
 
-    private fun resolveExistingModelFile(context: Context): File? {
-        val candidates = listOfNotNull(
-            internalModelFile(context),
-            context.applicationContext.getExternalFilesDir(null)?.let { File(it, MODEL_FILENAME) }
+    private fun resolveExistingModelFile(context: Context): Pair<File, String>? {
+        val appCtx = context.applicationContext
+        val flagshipCandidates = listOfNotNull(
+            internalModelFile(appCtx, MODEL_FILENAME),
+            appCtx.getExternalFilesDir(null)?.let { File(it, MODEL_FILENAME) },
+            appCtx.getExternalFilesDir(null)?.let { File(it, "model.litertlm") }
         )
-        return candidates.firstOrNull { it.exists() && it.length() >= EXPECTED_MIN_BYTES }
+        flagshipCandidates.firstOrNull { it.exists() && it.length() >= EXPECTED_MIN_BYTES }?.let {
+            return it to "InternVL3.5-2B"
+        }
+        val legacyCandidates = listOfNotNull(
+            internalModelFile(appCtx, LEGACY_SMOL_FILENAME),
+            appCtx.getExternalFilesDir(null)?.let { File(it, LEGACY_SMOL_FILENAME) }
+        )
+        legacyCandidates.firstOrNull { it.exists() && it.length() >= LEGACY_SMOL_MIN_BYTES }?.let {
+            return it to "SmolVLM2-500M"
+        }
+        return null
+    }
+
+    fun isFlagshipInstalled(context: Context?): Boolean {
+        if (context == null) return false
+        return resolveExistingModelFile(context)?.second == "InternVL3.5-2B"
     }
 
     fun refreshStatus(context: Context) {
         if (downloadJob?.isActive == true) return
         val existing = resolveExistingModelFile(context)
         if (existing != null) {
-            val mb = (existing.length() / (1024L * 1024L)).toInt().coerceAtLeast(1)
-            _state.value = VlmDownloadState.Ready(mb)
+            val mb = (existing.first.length() / (1024L * 1024L)).toInt().coerceAtLeast(1)
+            _state.value = VlmDownloadState.Ready(mb, existing.second)
         } else {
             _state.value = VlmDownloadState.NotInstalled
         }
@@ -100,14 +118,13 @@ object OfflineVlmDirectorEngine {
     fun startDownload(context: Context) {
         if (downloadJob?.isActive == true) return
         val appCtx = context.applicationContext
-        val existing = resolveExistingModelFile(appCtx)
-        if (existing != null) {
+        if (isFlagshipInstalled(appCtx)) {
             refreshStatus(appCtx)
             return
         }
         engineInitFailed = false
         downloadJob = downloadScope.launch {
-            val target = internalModelFile(appCtx)
+            val target = internalModelFile(appCtx, MODEL_FILENAME)
             val partFile = File(target.parentFile, "$MODEL_FILENAME.part")
             var conn: HttpURLConnection? = null
             try {
@@ -127,7 +144,7 @@ object OfflineVlmDirectorEngine {
                         connectTimeout = 20_000
                         readTimeout = 30_000
                         instanceFollowRedirects = false
-                        setRequestProperty("User-Agent", "TerasFrame-Android/6.7.0")
+                        setRequestProperty("User-Agent", "TerasFrame-Android/8.0.0")
                         if (existingPartBytes > 0L) {
                             setRequestProperty("Range", "bytes=$existingPartBytes-")
                         }
@@ -185,7 +202,7 @@ object OfflineVlmDirectorEngine {
                 }
 
                 if (!isActive) {
-                    _state.value = VlmDownloadState.NotInstalled
+                    refreshStatus(appCtx)
                     return@launch
                 }
 
@@ -198,10 +215,15 @@ object OfflineVlmDirectorEngine {
                     partFile.copyTo(target, overwrite = true)
                     partFile.delete()
                 }
+                // Remove old SmolVLM2 file automatically once flagship InternVL3.5-2B is ready
+                runCatching { internalModelFile(appCtx, LEGACY_SMOL_FILENAME).delete() }
+                runCatching { engine?.close() }
+                engine = null
+                engineModelPath = null
                 val finalMb = (target.length() / (1024L * 1024L)).toInt().coerceAtLeast(1)
-                _state.value = VlmDownloadState.Ready(finalMb)
+                _state.value = VlmDownloadState.Ready(finalMb, "InternVL3.5-2B")
             } catch (ce: CancellationException) {
-                _state.value = VlmDownloadState.NotInstalled
+                refreshStatus(appCtx)
                 throw ce
             } catch (t: Throwable) {
                 _state.value = VlmDownloadState.Error(t.message ?: "Gagal mengunduh model")
@@ -226,36 +248,49 @@ object OfflineVlmDirectorEngine {
         engineModelPath = null
         engineInitFailed = false
         val appCtx = context.applicationContext
-        val internal = internalModelFile(appCtx)
-        runCatching { internal.delete() }
-        runCatching { File(internal.parentFile, "$MODEL_FILENAME.part").delete() }
+        runCatching { internalModelFile(appCtx, MODEL_FILENAME).delete() }
+        runCatching { File(internalModelFile(appCtx, MODEL_FILENAME).parentFile, "$MODEL_FILENAME.part").delete() }
+        runCatching { internalModelFile(appCtx, LEGACY_SMOL_FILENAME).delete() }
+        runCatching { File(internalModelFile(appCtx, LEGACY_SMOL_FILENAME).parentFile, "$LEGACY_SMOL_FILENAME.part").delete() }
         _state.value = VlmDownloadState.NotInstalled
     }
 
     @Synchronized
-    private fun ensureEngine(context: Context): Engine? {
+    private fun ensureEngine(context: Context): Pair<Engine, String>? {
         if (engineInitFailed) return null
-        val modelFile = resolveExistingModelFile(context) ?: return null
+        val resolved = resolveExistingModelFile(context) ?: return null
+        val (modelFile, label) = resolved
         val existing = engine
         if (existing != null && existing.isInitialized() && engineModelPath == modelFile.absolutePath) {
-            return existing
+            return existing to label
         }
         return try {
             runCatching { existing?.close() }
             val cacheDir = File(context.applicationContext.cacheDir, "litertlm_cache").apply { mkdirs() }
-            val config = EngineConfig(
-                modelPath = modelFile.absolutePath,
-                backend = Backend.CPU(),
-                visionBackend = Backend.CPU(),
-                maxNumTokens = 512,
-                maxNumImages = 1,
-                cacheDir = cacheDir.absolutePath
-            )
-            val created = Engine(config)
-            created.initialize()
+            val created = runCatching {
+                val gpuCfg = EngineConfig(
+                    modelPath = modelFile.absolutePath,
+                    backend = Backend.GPU(),
+                    visionBackend = Backend.GPU(),
+                    maxNumTokens = 512,
+                    maxNumImages = 1,
+                    cacheDir = cacheDir.absolutePath
+                )
+                Engine(gpuCfg).also { it.initialize() }
+            }.getOrElse {
+                val cpuCfg = EngineConfig(
+                    modelPath = modelFile.absolutePath,
+                    backend = Backend.CPU(),
+                    visionBackend = Backend.CPU(),
+                    maxNumTokens = 512,
+                    maxNumImages = 1,
+                    cacheDir = cacheDir.absolutePath
+                )
+                Engine(cpuCfg).also { it.initialize() }
+            }
             engine = created
             engineModelPath = modelFile.absolutePath
-            created
+            created to label
         } catch (_: Throwable) {
             engineInitFailed = true
             engine = null
@@ -264,20 +299,21 @@ object OfflineVlmDirectorEngine {
     }
 
     /**
-     * Runs SmolVLM2-500M completely offline on a downscaled preview bitmap to produce
-     * one concise, image-grounded photography coaching tip (used when offline or when REST AI is down).
+     * Runs InternVL3.5-2B (or legacy SmolVLM2-500M) completely offline on a downscaled preview bitmap,
+     * grounded with exact YOLO/NIMA/lighting telemetry for sharp photography coaching.
      */
     @Synchronized
     fun describeAndDirectOffline(
         context: Context?,
         bitmap: Bitmap,
         isIndonesian: Boolean,
-        subjectHint: String? = null
+        subjectHint: String? = null,
+        telemetryHint: String? = null
     ): VlmDirectorAdvice? {
         if (context == null || bitmap.isRecycled || bitmap.width < 32 || bitmap.height < 32) return null
-        val activeEngine = ensureEngine(context) ?: return null
+        val (activeEngine, modelLabel) = ensureEngine(context) ?: return null
 
-        val maxSide = 384
+        val maxSide = if (modelLabel == "InternVL3.5-2B") 448 else 384
         val scale = minOf(1f, maxSide.toFloat() / maxOf(bitmap.width, bitmap.height).toFloat())
         val w = (bitmap.width * scale).toInt().coerceAtLeast(64)
         val h = (bitmap.height * scale).toInt().coerceAtLeast(64)
@@ -289,14 +325,15 @@ object OfflineVlmDirectorEngine {
 
         return try {
             val baos = ByteArrayOutputStream()
-            scaled.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+            scaled.compress(Bitmap.CompressFormat.JPEG, 84, baos)
             val jpegBytes = baos.toByteArray()
 
-            val hintClause = if (!subjectHint.isNullOrBlank()) " Main subject: $subjectHint." else ""
+            val hintClause = if (!subjectHint.isNullOrBlank()) " Subjek utama: $subjectHint." else ""
+            val sensorClause = if (!telemetryHint.isNullOrBlank()) " Data sensor: $telemetryHint." else ""
             val prompt = if (isIndonesian) {
-                "Kamu fotografer pro.$hintClause Pilih garis komposisi terbaik (Cross, Center Vertical, 1/3 Vertical, atau Radial) lalu tulis 1 kalimat ringkas arahan posisi & sudut (maks 16 kata, bahasa Indonesia natural)."
+                "Kamu sutradara fotografi pro.$hintClause$sensorClause Berdasarkan foto dan data sensor, tulis 1 kalimat singkat arahan posisi kamera, pencahayaan, dan estetika (maks 16 kata, bahasa Indonesia natural, tanpa tanda kutip)."
             } else {
-                "You are a pro photographer.$hintClause Pick the best guideline (Cross, Center Vertical, 1/3 Vertical, or Radial) and write 1 crisp framing & level instruction (max 16 words)."
+                "You are a pro photography director.$hintClause$sensorClause Using the photo and sensor telemetry, write 1 crisp framing & lighting instruction (max 16 words, no quotes)."
             }
 
             val rawReply = activeEngine.createConversation().use { conv ->
@@ -312,8 +349,8 @@ object OfflineVlmDirectorEngine {
             }
 
             val cleaned = rawReply
-                .replace(Regex("<\\|[^|>]+\\|>"), "")
-                .replace(Regex("\\s+"), " ")
+                .replace(Regex("<\|[^|>]+\|>"), "")
+                .replace(Regex("\s+"), " ")
                 .trim()
                 .take(150)
 
@@ -322,6 +359,28 @@ object OfflineVlmDirectorEngine {
             null
         } finally {
             if (scaled !== bitmap && !scaled.isRecycled) runCatching { scaled.recycle() }
+            scheduleIdleUnload(context)
         }
+    }
+
+    /** v8.1.0 Releases 1.5-2.4 GB VLM RAM automatically after 45s idle (or 10s when phone is warm/hot). */
+    private fun scheduleIdleUnload(context: Context?) {
+        idleUnloadJob?.cancel()
+        val delayMs = when (if (context != null) ThermalAiGovernor.selectTier(context) else ThermalAiGovernor.Tier.NORMAL) {
+            ThermalAiGovernor.Tier.HOT_OR_LOW_BATTERY -> 8_000L
+            ThermalAiGovernor.Tier.WARM -> 20_000L
+            ThermalAiGovernor.Tier.NORMAL -> 45_000L
+        }
+        idleUnloadJob = downloadScope.launch {
+            kotlinx.coroutines.delay(delayMs)
+            unloadEngineNow()
+        }
+    }
+
+    @Synchronized
+    fun unloadEngineNow() {
+        runCatching { engine?.close() }
+        engine = null
+        engineModelPath = null
     }
 }

@@ -633,9 +633,9 @@ private fun SettingsContent(
                             headlineContent = {
                                 Text(
                                     text = if (isIndonesian) {
-                                        "AI Vision Asli Offline (SmolVLM2 · 346 MB)"
+                                        "AI Vision Offline (InternVL3.5-2B · 1.62 GB)"
                                     } else {
-                                        "Offline Vision AI Model (SmolVLM2 · 346 MB)"
+                                        "Offline Vision AI (InternVL3.5-2B · 1.62 GB)"
                                     },
                                     style = MaterialTheme.typography.bodyLarge,
                                     fontWeight = FontWeight.Medium
@@ -655,9 +655,9 @@ private fun SettingsContent(
                                             "Downloading ${(st.progress * 100).toInt()}% (${st.downloadedMb} / ${st.totalMb} MB)..."
                                         }
                                         is OfflineVlmDirectorEngine.VlmDownloadState.Ready -> if (isIndonesian) {
-                                            "Aktif & siap offline (${st.sizeMb} MB tersimpan di HP)."
+                                            "Aktif: ${st.modelLabel} (${st.sizeMb} MB tersimpan di HP)."
                                         } else {
-                                            "Installed & ready offline (${st.sizeMb} MB on device)."
+                                            "Active: ${st.modelLabel} (${st.sizeMb} MB on device)."
                                         }
                                         is OfflineVlmDirectorEngine.VlmDownloadState.Error -> if (isIndonesian) {
                                             "Gagal: ${st.message}. Ketuk Unduh untuk melanjutkan."
@@ -711,13 +711,25 @@ private fun SettingsContent(
                                         }
                                     }
                                     is OfflineVlmDirectorEngine.VlmDownloadState.Ready -> {
-                                        TextButton(
-                                            onClick = {
-                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                OfflineVlmDirectorEngine.deleteModel(context)
+                                        val readySt = vlmState as OfflineVlmDirectorEngine.VlmDownloadState.Ready
+                                        if (readySt.modelLabel != "InternVL3.5-2B") {
+                                            TextButton(
+                                                onClick = {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    OfflineVlmDirectorEngine.startDownload(context)
+                                                }
+                                            ) {
+                                                Text(if (isIndonesian) "Upgrade" else "Upgrade")
                                             }
-                                        ) {
-                                            Text(if (isIndonesian) "Hapus" else "Delete")
+                                        } else {
+                                            TextButton(
+                                                onClick = {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    OfflineVlmDirectorEngine.deleteModel(context)
+                                                }
+                                            ) {
+                                                Text(if (isIndonesian) "Hapus" else "Delete")
+                                            }
                                         }
                                     }
                                 }

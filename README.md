@@ -1,167 +1,66 @@
 <div align="center">
 
-  <img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" alt="Zoom Box Camera logo" width="128"/>
+# TerasFrame AI Camera
 
-  <h1>Zoom Box Camera</h1>
+**Kamera AI Android dengan Panduan Komposisi Cerdas, Film LUT Sinematik, dan Machine Learning Lokal 100% di Perangkat.**
 
-  <p><em>Retro film looks, modern camera engineering.</em></p>
-
-  <p>
-    <img alt="Android API 29+" src="https://img.shields.io/badge/Android-API%2029%2B-3DDC84?style=flat-square&logo=android&logoColor=white"/>
-    <img alt="Kotlin" src="https://img.shields.io/badge/Kotlin-2.2-7F52FF?style=flat-square&logo=kotlin&logoColor=white"/>
-    <img alt="Jetpack Compose" src="https://img.shields.io/badge/UI-Jetpack%20Compose-4285F4?style=flat-square&logo=jetpackcompose&logoColor=white"/>
-    <img alt="CameraX + Camera2" src="https://img.shields.io/badge/Camera-CameraX%20%2B%20Camera2-34A853?style=flat-square"/>
-    <img alt="License: GPL-3.0" src="https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square"/>
-  </p>
+![Android API 29+](https://img.shields.io/badge/Android-API%2029%2B-3DDC84?style=flat-square&logo=android&logoColor=white)
+![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?style=flat-square&logo=kotlin&logoColor=white)
+![CameraX + Camera2](https://img.shields.io/badge/Camera-CameraX%20%2B%20Camera2-4285F4?style=flat-square)
+![License GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)
 
 </div>
 
-<div align="center">
-
-  
-
-  <a href="https://play.google.com/store/apps/details?id=eu.indukto.zoombox">
-    <img alt="Get it on Google Play" height="80" src="assets/googleplay.png"/>
-  </a>
-
-  
-</div>
+**TerasFrame** (`com.terasframe.camera`) adalah aplikasi kamera AI Android independen berbasis **Jetpack Compose**, **CameraX**, dan **Camera2** yang dirancang untuk menghasilkan foto estetik siap unggah secara cepat — baik di luar ruangan, senja, maupun kafe/dalam ruangan.
 
 ---
 
-**Zoom Box Camera** is a retro-themed Android camera app built with **Jetpack Compose** and **CameraX**. A live *Zoom Box* framing overlay shows the exact crop area before you shoot, paired with vintage film color processing, 3D LUT grading, and full manual controls — the darkroom, back in your pocket.
+## Fitur Utama
 
-> 💡 **Have a feature request?** Open an [issue](https://github.com/Indukto/zoom-box/issues) 
+### 1. AI Komposisi & Auto-Frame Cerdas
+- **Mesin Auto-Frame 14-Crop (`FramedCandidateCropEngine`)**: Memindai seluruh 9 kotak grid 3×3 secara adil tanpa bias objek tengah, menghasilkan hingga 14 kandidat bingkai di sekitar subjek utama, lalu menilai setiap kandidat dengan **NIMA Aesthetic** dan profil cahaya lokal.
+- **Komposisi Adaptif Sesuai Pemandangan**: Otomatis memusatkan subjek kafe/makanan/produk di kotak tengah 3×3, atau menggeser ke **Langit 2/3 (`HORIZON_LOW_SKY`)**, **Rule of Thirds**, dan **Siluet** saat menghadapi senja, langit dramatis, atau arsitektur.
+- **Frame Manual Cepat 100% Offline (`Your Frame`)**: Menggambar kotak pilihan sendiri langsung diproses secara lokal dalam `< 0,3` detik dengan kunci pelacakan stabil.
+- **Dukungan Penuh 360°**: Mendukung mode portrait, landscape kiri/kanan, terbalik 180°, serta sudut miring/tilt dengan crosshair tengah `(0.5, 0.5)` yang bersih.
 
-##  Screenshots
+### 2. Arsitektur AI Hibrida (20 Model `.tflite` + VLM Offline + Cloud Opsional)
+- **20 Model Lokal `.tflite`** (berjalan langsung di perangkat):
+  - Deteksi & pelacakan: `YOLO11m` (INT8), `Face Landmarks` (478 titik), `Face Blendshapes`, `Pose Landmarks Heavy` (33 titik), `Hand Detector`, `Hand Landmarks`, `Gesture Embedder`, `Canned Gesture Classifier` (auto-shutter gestur tangan).
+  - Estetika, ruang & cahaya: `NIMA Aesthetic`, `NIMA Technical`, `Depth Anything V2`, `M-LSD` (garis arsitektur/horizon), `FFNet-40S` (segmentasi langit/gedung/vegetasi), `DINOv2 ViT-S/14` (sidik visual), `EfficientNet-Lite2`, `Selfie Multiclass`, `U²-Net`.
+  - Peningkatan kualitas foto pasca-jepret: `NAFNet-SIDD-width32` (denoise & ketajaman natural), `Real-ESRGAN x4plus` (cadangan), dan `Zero-DCE` (cahaya malam).
+- **Otak VLM Multimodal Offline (`InternVL3.5-2B` · 1.62 GB)**: Dapat diunduh 1-klik langsung dari menu **Pengaturan → AI Vision Offline** (disimpan di luar APK dengan fitur resume) menggunakan runtime **Google LiteRT-LM**, dipasok data sensor & NIMA untuk arahan komposisi satu kalimat yang tajam tanpa internet.
 
-<div align="center">
+### 3. Machine Learning Lokal Belajar Mandiri (`OnDeviceMlTasteEngine`)
+- Belajar langsung dari kebiasaan memotret Anda di perangkat (tersimpan di `terasframe_ml_brain_v7.json`, tanpa unggah data pribadi):
+  - **Bank Prototipe Visual `DINOv2`** (48 positif & 24 negatif) untuk mengenali gaya objek favorit Anda.
+  - **Contextual Bandit Komposisi**: Mengingat pilihan sudut favorit (`Tengah`, `Rule of Thirds`, `Langit 2/3`, dll.) per jenis suasana dan orientasi.
+  - **Bobot Cahaya & Subjek Adaptif**: Otomatis menyesuaikan preferensi warna hidup, cahaya hangat, kilau lampu, kontras, serta kecenderungan objek kafe maupun elektronik estetik.
+  - **Regresi Zoom, EV & Filter**: Menyesuaikan bias zoom, kecerahan (EV), dan rekomendasi filter secara bertahap (Lv.1–Lv.5 di menu Pengaturan).
 
-  <img src="assets/Screenshot_20261014-173904.png" alt="Viewfinder with temperature control" width="220"/>
-  <img src="assets/Screenshot_20261014-174013.png" alt="Zoom Box framing overlay at 39 mm with white-balance picker" width="220"/>
-
-  <br/>
-
-  <img src="assets/Screenshot_20261014-173929.png" alt="Film-style picker with 15 styles" width="220"/>
-  <img src="assets/03-settings.png" alt="Settings with capture options" width="220"/>
-
-</div>
-
----
-
-##  Features
-
-### Frame 
-
-- **Zoom Box** — A live 4:3 overlay on the viewfinder that previews the final crop. Digital zoom (1×–3×) scales the box, so you frame *exactly* what gets saved.
-- **Multi-lens** — Ultra-wide, Primary (with digital zoom), and Tele. Digital zoom uses a center crop from the full sensor.
-- **Manual controls** — Exposure compensation (−3 to +3 EV in ⅒ stops), a color temperature/tint plot, flash modes, grid lines, and a self-timer (3/5/10 s). The front camera has no LED, so it uses the screen as a flash; Auto uses the ambient light sensor.
-
-### Film 
-
-- **15 film looks** — Warm Portrait, Monochrome 400, Instant Classic, Cross Process, Instant Vintage, Moody, Muted Meadow, Sunlit Spill, Golden 200, Street Mono 400, Vivid Cool 400, CCD Digicam, Classic Slide, FXN Daily, and Normal (pass-through). Twelve are graded through a 3D LUT plus per-look tonal parameters; Classic Slide and FXN Daily are JSON-only parametric grades with no LUT, and Normal renders ungraded.
-- **JSON look profiles** — Every look is fully described by an editable `assets/cameras/*.json` file, and the Film-Style picker is built from the loaded catalog: a look with no `FilmPreset` entry still shows up in the grid and in the swipe cycle. The capture pipeline prefers the JSON and falls back to the built-in enum, so adding or tuning a look is an *asset change, not a code change*.
-- **Your own looks** — Film-Style picker: the **New Look** tile at the end of the grid starts one from scratch, the gear on the selected tile customises it (a bundled look opens an editable copy, one of your own reopens in place), and the editor deck can delete it again; bend the tone, split-toning, grain and artifact stages with the sliders while the *live* viewfinder grades what you are building, then save it. Your looks sit in the same picker and swipe cycle as the bundled fifteen, and they are plain JSON documents on the device — nothing is uploaded, and nothing leaves the phone.
-- **Your own LUTs** — The editor's LUT row imports an Adobe `.cube` from the device: the file is copied into the app's own storage, validated by parsing it, and recorded in the look's JSON profile, so a look can grade through a LUT you brought with you. Bundled looks keep pointing at the shipped `.cube`; nothing is fetched.
-- **Film processing pipeline** — One shared `RetroRenderParams` snapshot (LUT + film curve, contrast/saturation/vibrance, split toning, bloom, fringing, soft focus, milky haze, grain, artifacts) drives all three render back-ends with a single signal chain:
-  - **Live preview** — GLES fragment shader (grain + vignette shown in the viewfinder; dust/scratches/light-leak are capture-only).
-  - **CPU capture** — Pixel filter applied to the saved JPEG.
-  - **GPU capture** — Offscreen EGL processor reusing the exact same preview shader, on by default with automatic CPU fallback on any failure.
-- **Film artifacts** — Highlight roll-off (filmic shoulder), black-point fade, parametric vignette, procedural film grain (value-noise, midtone-weighted, optional chroma for dye-cloud/CCD speckle), plus procedurally generated dust specks, vertical scratches, and warm corner light leaks — **no texture assets required**.
-
-###  Capture & manage
-
-- **Double exposure** — Screen-blends each shot with the previous one (the retained frame is downscaled to a 1080 px ghost, so the effect costs a few MB rather than a second 12 MP frame). Applied after the film grade, so both "exposures" carry the same look.
-- **RAW (DNG)** — Full-resolution RAW via the Camera2 API, captured in parallel to JPEG, with per-lens detection.
-- **In-app gallery** — A film-card layout with EXIF metadata, plus share and delete.
-
-###  Privacy & legal
-
-- **Fully offline** — no `INTERNET` permission: Android blocks all network access. No ads, no analytics, no trackers, no crash reporting. Photos never leave the device (sharing is user-initiated), and no GPS/location data is written into photos.
-- **In-app legal pages** — Settings → Legal: Privacy (GDPR) and open-source licenses, translated into all 15 supported languages.
-
+### 4. Warna Film & LUT 3D Sinematik
+- Mendukung **3D LUT `.cube`** real-time di pratinjau OpenGL ES maupun hasil jepretan (CPU/GPU), termasuk preset **Senja i12** (`senja_iphone.cube`) yang diracik khusus untuk warna langit senja biru-merah muda dengan perlindungan warna kulit dan *highlight roll-off*, serta kemampuan impor file `.cube` milik sendiri.
+- Kontrol manual lengkap: **RAW (DNG)**, kompensasi eksposur (EV), *white balance*, multi-lensa (Ultrawide, Primary, Tele), *double exposure*, dan galeri dalam aplikasi.
 
 ---
 
+## Cara Sinkronisasi Model & Build
 
-##  Film Looks
-
-Each LUT-backed look combines a `.cube` 3D LUT — twelve ship in `app/src/main/assets/luts/`; a look you author may point at a `.cube` you imported instead (`filesDir/luts/<name>.cube`) — with per-look defaults — grain strength/chroma, film S-curve, contrast, saturation, vibrance, bloom, split toning, fringing, soft focus, milky haze, highlight roll-off, fade, vignette, dust, scratches, and light leak — all expressed in the look's JSON profile. Two JSON-only looks (Classic Slide, FXN Daily) skip the LUT and grade purely through those parameters.
-
-| Look | Vibe |
-|---|---|
-| 🌸 Warm Portrait | Soft, flattering skin tones |
-| ⚫ Monochrome 400 | Classic black & white |
-| 🧊 Instant Classic | Clean instant-film neutrality |
-| 🎞️ Cross Process | Wild, shifted color chemistry |
-| 📸 Instant Vintage | Aged instant-film warmth |
-| 🌧️ Moody | Low-key, cinematic shadows |
-| 🍃 Muted Meadow | Desaturated, earthy calm |
-| ☀️ Sunlit Spill | Golden-hour glow |
-| 🌇 Golden 200 | Warm 200-speed color negative |
-| 🏙️ Street Mono 400 | Gritty monochrome for the city |
-| 💠 Vivid Cool 400 | Punchy, cool-toned saturation |
-| 📀 CCD Digicam | Early digital-sensor nostalgia |
-| 🎞️ Classic Slide | Punchy slide film with cool shadows |
-| 🎞️ FXN Daily | Everyday 35mm color negative, gentle and warm |
-| ✨ Normal | Pure pass-through, no grade |
-
-The four newest looks (Golden 200, Street Mono 400, Vivid Cool 400, CCD Digicam) use LUTs adapted from the MIT-licensed DAZZ Retro Camera reference and renamed to avoid third-party trademarks — see `app/src/main/assets/luts/NOTICE.txt` for provenance.
-
----
-
-##  Tech Stack
-
-| Layer | Tech |
-|---|---|
-| UI | Jetpack Compose + Material 3 (Expressive, dynamic color) |
-| Camera | CameraX (Preview + ImageCapture) + Camera2 (RAW) |
-| Arch | MVVM (ViewModel + StateFlow) |
-| Async | Kotlin Coroutines & Flow |
-| Effects | GLES fragment shaders, CPU pixel filter, EGL offscreen capture, Adobe `.cube` 3D LUT |
-| Look profiles | JSON in `assets/cameras/`, plus user looks and imported LUTs under `filesDir/` (model + loader + registry + stores in `eu.indukto.zoombox.color`) |
-| Persistence | Jetpack DataStore |
-| Build | Gradle + Kotlin DSL (Kotlin 2.2, AGP 9) |
-
----
-
-##  Getting Started
-
-**Prerequisites:** [Android Studio Ladybug (2024.2.1)+](https://developer.android.com/studio), a device or emulator on **API 29+**.
-
+### 1. Unduh 20 Model `.tflite` Lokal (Termux / Linux)
 ```bash
-git clone https://github.com/Indukto/zoom-box.git
-cd zoom-box
+bash scripts/sync_v66_models.sh
 ```
 
-Open the project in Android Studio, sync Gradle, and hit **Run**. That's it — no API keys, no configuration.
+### 2. Build APK Release via GitHub Actions / Gradle
+Push perubahan ke branch `main` untuk memicu workflow `.github/workflows/build-apk.yml`, atau jalankan secara lokal:
+```bash
+./gradlew assembleRelease
+```
 
 ---
 
-##  Testing
+## Lisensi & Atribusi Sumber Terbuka
 
-Compile the app:
+Proyek ini berlisensi **GNU General Public License v3.0 (GPL-3.0)** — lihat file [`LICENSE`](LICENSE) untuk detail lengkap.
 
-```bash
-./gradlew :app:compileDebugKotlin
-```
-
-Run the JVM tests for the color pipeline (preset → params mapping, JSON profile parsing, JSON ↔ enum parity, catalog/picker lookups, the CPU filter's behavior locks and the double-exposure blend), which live in `app/src/test/java/eu/indukto/zoombox/color/`:
-
-```bash
-./gradlew :app:testDebugUnitTest --tests "eu.indukto.zoombox.color.*"
-```
-
-The CPU filter also ships an opt-in benchmark (1 warm-up + 5 timed runs over a 4000x3000 frame, printing median/min ms plus an output checksum):
-
-```bash
-RETRO_BENCH=1 ./gradlew :app:testDebugUnitTest --tests "eu.indukto.zoombox.color.RetroFilterBenchmark"
-```
-
-The full suite compiles and passes with `./gradlew :app:testDebugUnitTest`.
-
----
-
-##  License
-
-This project is licensed under the [GNU General Public License v3.0](LICENSE).
+- **TerasFrame** dikembangkan sebagai proyek independen dengan Package ID terpisah (`com.terasframe.camera`) yang dibangun dan berevolusi di atas fondasi kode sumber terbuka **Zoom Box Camera** (GPL-3.0).
+- Model AI lokal yang digunakan mengikuti lisensi open-source masing-masing (Apache-2.0 / MIT / BSD dari LiteRT Community, MediaPipe, Qualcomm AI Hub, dan OpenGVLab).

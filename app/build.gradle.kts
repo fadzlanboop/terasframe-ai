@@ -9,12 +9,12 @@ android {
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "eu.indukto.zoombox"
+    applicationId = "com.terasframe.camera"
     minSdk = 29
     targetSdk = 36
-    val appVersionBase = "7.4.0"
+    val appVersionBase = "8.2.0"
     val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
-    versionCode = 70600 + ciRunNumber
+    versionCode = 80200 + ciRunNumber
     versionName = if (ciRunNumber > 0) "$appVersionBase-b$ciRunNumber" else appVersionBase
     ndk {
       // Drop x86/x86_64 PC-emulator binaries while keeping both 64-bit & 32-bit real Android phones

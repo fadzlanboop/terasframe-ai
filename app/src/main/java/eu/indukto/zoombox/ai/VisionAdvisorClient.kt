@@ -2060,13 +2060,23 @@ object VisionAdvisorClient {
                 mlDetections = mlDetections,
                 geometry = geometry
             )
-            val offlineWithGem = selectSingleBestFrame(offlineRes, isIndonesian, emphasisMode, context)
+            val framedOptimized = FramedCandidateCropEngine.optimizeOfflineFraming(
+                context = context,
+                bitmap = uprightBitmap,
+                result = offlineRes,
+                isOutdoorOrSkyStrong = lighting.topLuma > lighting.centerLuma + 22f || offlineCategory in setOf(SceneCategory.LANDSCAPE, SceneCategory.SKY, SceneCategory.TREE_ARCH),
+                safeZoomCeiling = predictSafeCrispZoomCeiling(lighting),
+                isIndonesian = isIndonesian
+            )
+            val offlineWithGem = selectSingleBestFrame(framedOptimized, isIndonesian, emphasisMode, context)
+            val sensorTelemetry = "box=(${String.format(Locale.US, "%.2f,%.2f", offlineWithGem.box.centerX, offlineWithGem.box.centerY)}),score=${offlineWithGem.compositionScore}/100,ev=${String.format(Locale.US, "%+.1f", offlineWithGem.suggestedEv)},rule=${offlineWithGem.rule.name}"
             val vlmAdvice = localVlmAdvice ?: if (OfflineVlmDirectorEngine.isModelReady(context)) {
                 OfflineVlmDirectorEngine.describeAndDirectOffline(
                     context = context,
                     bitmap = uprightBitmap,
                     isIndonesian = isIndonesian,
-                    subjectHint = offlineNames.firstOrNull()
+                    subjectHint = offlineNames.firstOrNull(),
+                    telemetryHint = sensorTelemetry
                 )
             } else null
             val onlinePrior = HybridAiFusionHub.getFreshOnlinePrior()

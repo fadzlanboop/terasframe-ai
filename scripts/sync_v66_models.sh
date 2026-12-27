@@ -45,14 +45,17 @@ unzip -o -j "$TMP/gesture_recognizer.task" "hand_landmarker.task" "hand_gesture_
 unzip -o -j "$TMP/hand_landmarker.task" "hand_detector.tflite" "hand_landmarks_detector.tflite" -d "$ASSETS"
 unzip -o -j "$TMP/hand_gesture_recognizer.task" "gesture_embedder.tflite" "canned_gesture_classifier.tflite" -d "$ASSETS"
 
+# 9. NAFNet-SIDD-width32 FP16 Natural Denoise & Detail Restoration (62.5 MB, v8.0.0)
+dl "https://huggingface.co/litert-community/NAFNet-SIDD-width32-LiteRT/resolve/main/nafnet_sidd_width32_fp16.tflite" "$ASSETS/nafnet_sidd_width32_fp16.tflite"
+
 rm -rf "$TMP"
 
-echo "=== [3/3] Verifikasi 19 model .tflite di $ASSETS ==="
+echo "=== [3/3] Verifikasi 20 model .tflite di $ASSETS ==="
 COUNT=$(ls -1 "$ASSETS"/*.tflite 2>/dev/null | wc -l)
 echo "Total file .tflite ditemukan: $COUNT"
 ls -lh "$ASSETS"/*.tflite
-if [ "$COUNT" -lt 19 ]; then
-  echo "PERINGATAN: Jumlah model kurang dari 19 ($COUNT). Cek koneksi internet lalu jalankan ulang."
+if [ "$COUNT" -lt 20 ]; then
+  echo "PERINGATAN: Jumlah model kurang dari 20 ($COUNT). Cek koneksi internet lalu jalankan ulang."
   exit 1
 fi
-echo "SUKSES: Semua 19 model AI flagship v6.6.0 lengkap!"
+echo "SUKSES: Semua 20 model AI flagship v8.0.0 (termasuk NAFNet Natural Denoise) lengkap!"
