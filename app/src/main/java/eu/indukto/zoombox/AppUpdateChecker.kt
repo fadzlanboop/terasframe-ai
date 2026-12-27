@@ -19,7 +19,7 @@ data class AppUpdateInfo(
 )
 
 /**
- * v8.4.0 Lightweight GitHub Release Update Checker:
+ * v8.4.1 Lightweight GitHub Release Update Checker:
  * Queries the public GitHub Releases API once on each app launch (non-blocking IO, silent offline failover)
  * so users immediately see new releases, feature improvements, and bug fixes without manual checking.
  */
@@ -123,9 +123,6 @@ object AppUpdateChecker {
 
     private fun parseChangelogLines(rawBody: String): List<String> {
         val cleaned = rawBody
-            .replace("
-", "
-")
             .lines()
             .map { line ->
                 line.trim()
