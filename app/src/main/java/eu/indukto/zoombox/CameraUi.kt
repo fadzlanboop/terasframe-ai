@@ -3352,37 +3352,14 @@ fun CameraActiveScreen(
                     isZoomingOutAfterAi = false
                 }
 
-                // Manual Mode Smooth Zoom In & Out (tapping .5x/1x/2x/3x/5x glides smoothly at 120Hz;
-                // active finger pinch tracks 1:1 instantly with zero lag).
-                viewModel.digitalZoomRatio.collectLatest { rawTarget ->
-                    val targetZ = rawTarget.coerceIn(1.0f, maxHw.coerceAtMost(8.0f))
-                    val startZ = currentHwZoomRef.floatValue.coerceIn(1.0f, maxHw)
-                    val delta = kotlin.math.abs(targetZ - startZ)
-                    if (delta < 0.008f) return@collectLatest
-                    val nowMs = System.currentTimeMillis()
-                    val dtMs = nowMs - lastManualZoomEventMs.longValue
-                    lastManualZoomEventMs.longValue = nowMs
-                    // Rapid small updates (< 0.14x within 85ms) indicate continuous finger pinch -> track 1:1 immediately
-                    if (dtMs < 85L && delta < 0.14f) {
-                        currentHwZoomRef.floatValue = targetZ
-                        runCatching { camCtrl.setZoomRatio(targetZ) }
-                        return@collectLatest
-                    }
-                    // Discrete zoom button tap (1x -> 2x -> 3x -> 5x -> 1x or Ultrawide zoom) -> silky 340ms ease-out glide!
-                    val durationNs = 340_000_000L
-                    val startNs = withFrameNanos { it }
-                    while (true) {
-                        val nowNs = withFrameNanos { it }
-                        val t = ((nowNs - startNs).toFloat() / durationNs.toFloat()).coerceIn(0f, 1f)
-                        val inv = 1f - t
-                        val eased = 1f - inv * inv * inv
-                        val z = (startZ + (targetZ - startZ) * eased).coerceIn(1.0f, maxHw)
-                        currentHwZoomRef.floatValue = z
-                        runCatching { camCtrl.setZoomRatio(z) }
-                        if (t >= 1f) break
-                    }
-                    currentHwZoomRef.floatValue = targetZ
-                    runCatching { camCtrl.setZoomRatio(targetZ) }
+                // v8.4.2 Classic White ZoomBox Frame Mode (Manual 1x-5x):
+                // Keep live hardware preview at 1.0x in manual mode so the iconic white focal-length
+                // ZoomBox frame (e.g. "39 mm") shrinks & expands cleanly over the wide viewfinder
+                // without double-zooming or shutter-press zoom jumps. AI LOCKED mode still uses
+                // silky 60Hz exponential hardware auto-zoom above!
+                if (currentHwZoomRef.floatValue > 1.01f) {
+                    currentHwZoomRef.floatValue = 1.0f
+                    runCatching { camCtrl.setZoomRatio(1.0f) }
                 }
             }
         }
@@ -3794,7 +3771,7 @@ fun CameraActiveScreen(
             vfHeight = vfHeight,
             aspectRatio = aspectRatio,
             showFocalLabel = aiFramingState.stage == AiFlowStage.IDLE && aiFramingState.successToast == null,
-            suppressZoomBox = isZoomingOutAfterAi || (!isFrontCamera && (activeCamera?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 1f) > 1.05f) || (aiFramingState.stage == AiFlowStage.LOCKED && aiFramingState.showBoxOverlay && aiFramingState.autoZoomEnabled),
+            suppressZoomBox = isZoomingOutAfterAi || (aiFramingState.stage == AiFlowStage.LOCKED && aiFramingState.showBoxOverlay && aiFramingState.autoZoomEnabled),
             gridAlpha = gridAlpha,
             parentWidth = totalWidth,
             parentHeight = totalHeight,
@@ -4607,7 +4584,11 @@ fun CameraActiveScreen(
                     val desiredHwZoom = (effectiveFocalLength.toFloat() / (nativeFocalForCrop ?: 23f)).coerceAtLeast(1.0f)
                     val maxHwZoom = hwCam?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 1.0f
                     val appliedHwZoom = desiredHwZoom.coerceIn(1.0f, maxHwZoom.coerceAtLeast(1.0f))
-                    val useHardwareZoom = !isFrontCamera &&
+                    val isAiHwZoomLocked = aiFramingState.stage == AiFlowStage.LOCKED &&
+                        aiFramingState.showBoxOverlay &&
+                        aiFramingState.autoZoomEnabled
+                    val useHardwareZoom = isAiHwZoomLocked &&
+                        !isFrontCamera &&
                         hwCam != null &&
                         desiredHwZoom > 1.06f &&
                         appliedHwZoom > 1.06f
