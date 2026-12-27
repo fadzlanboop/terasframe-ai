@@ -1,0 +1,354 @@
+package eu.indukto.zoombox.ai
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.os.SystemClock
+import org.tensorflow.lite.Interpreter
+import java.io.FileInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.MappedByteBuffer
+import java.nio.channels.FileChannel
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * v6.2.0 On-Device Face & Pose Precision Engine powered by Google MediaPipe LiteRT.
+ *
+ * Bundled models (Apache-2.0, official Google MediaPipe):
+ * 1. `assets/face_landmarks_detector.tflite` (2.44 MB)
+ *    - Input:  `[1, 256, 256, 3]` FLOAT32 (`0..1` RGB)
+ *    - Output: dynamically bound by tensor element count (`1434` = 478x3 landmarks, `1` = presence)
+ * 2. `assets/pose_landmarks_detector.tflite` (2.69 MB)
+ *    - Input:  `[1, 256, 256, 3]` FLOAT32 (`0..1` RGB)
+ *    - Output: dynamically bound by tensor element count (`195` = 39x5 keypoints, `1` = presence)
+ *
+ * Includes a 450 ms thermal/rate-limit cache so continuous Live Scout sessions stay cool on
+ * Samsung Galaxy A56 while preserving smooth Eye-Lock & Anti-Amputation Joint Guard framing.
+ */
+object FacePosePrecisionEngine {
+    private const val FACE_MODEL = "face_landmarks_detector.tflite"
+    private const val POSE_MODEL = "pose_landmarks_detector.tflite"
+    private const val INPUT_SIZE = 256
+    private const val MIN_INFERENCE_INTERVAL_MS = 450L
+
+    private const val LEFT_EYE_OUTER = 33
+    private const val LEFT_EYE_INNER = 133
+    private const val LEFT_EYE_TOP = 159
+    private const val LEFT_EYE_BOTTOM = 145
+    private const val RIGHT_EYE_INNER = 362
+    private const val RIGHT_EYE_OUTER = 263
+    private const val RIGHT_EYE_TOP = 386
+    private const val RIGHT_EYE_BOTTOM = 374
+
+    private val CRITICAL_JOINT_INDICES = intArrayOf(13, 14, 15, 16, 25, 26, 27, 28)
+
+    data class PortraitPrecisionResult(
+        val hasFace: Boolean,
+        val eyeCenterX: Float,
+        val eyeCenterY: Float,
+        val eyeAspectRatio: Float,
+        val isBlinking: Boolean,
+        val hasPose: Boolean,
+        val visibleJointYs: List<Float>,
+        val posePresence: Float
+    )
+
+    @Volatile private var faceInterpreter: Interpreter? = null
+    @Volatile private var poseInterpreter: Interpreter? = null
+    @Volatile private var faceDisabled = false
+    @Volatile private var poseDisabled = false
+
+    private var inputBuf: ByteBuffer? = null
+    private var argbPixels: IntArray? = null
+
+    private var faceOutMap: HashMap<Int, Any>? = null
+    private var faceLandmarksIdx = 0
+    private var facePresenceIdx = 1
+
+    private var poseOutMap: HashMap<Int, Any>? = null
+    private var poseLandmarksIdx = 0
+    private var posePresenceIdx = 1
+
+    private var lastRunMs: Long = 0L
+    private var cachedResult: PortraitPrecisionResult? = null
+
+    private fun loadModelMapped(context: Context, assetName: String): MappedByteBuffer {
+        val afd = context.assets.openFd(assetName)
+        FileInputStream(afd.fileDescriptor).use { fis ->
+            return fis.channel.map(FileChannel.MapMode.READ_ONLY, afd.startOffset, afd.declaredLength)
+        }
+    }
+
+    @Synchronized
+    private fun ensureSharedBuffers() {
+        if (inputBuf == null) {
+            inputBuf = ByteBuffer.allocateDirect(1 * INPUT_SIZE * INPUT_SIZE * 3 * 4)
+                .order(ByteOrder.nativeOrder())
+        }
+        if (argbPixels == null) {
+            argbPixels = IntArray(INPUT_SIZE * INPUT_SIZE)
+        }
+    }
+
+    @Synchronized
+    private fun ensureFace(context: Context): Interpreter? {
+        if (faceDisabled) return null
+        faceInterpreter?.let { return it }
+        return try {
+            ensureSharedBuffers()
+            val opts = Interpreter.Options().apply {
+                setNumThreads(2)
+                setUseXNNPACK(true)
+            }
+            val interp = Interpreter(loadModelMapped(context.applicationContext, FACE_MODEL), opts)
+            val map = HashMap<Int, Any>(interp.outputTensorCount)
+            var lmIdx = 0
+            var presIdx = 1
+            for (i in 0 until interp.outputTensorCount) {
+                val t = interp.getOutputTensor(i)
+                map[i] = ByteBuffer.allocateDirect(t.numBytes()).order(ByteOrder.nativeOrder())
+                val elems = t.numElements()
+                if (elems == 1434) lmIdx = i
+                else if (elems == 1 && i != lmIdx) presIdx = i
+            }
+            faceLandmarksIdx = lmIdx
+            facePresenceIdx = presIdx
+            faceOutMap = map
+            faceInterpreter = interp
+            interp
+        } catch (_: Throwable) {
+            faceDisabled = true
+            null
+        }
+    }
+
+    @Synchronized
+    private fun ensurePose(context: Context): Interpreter? {
+        if (poseDisabled) return null
+        poseInterpreter?.let { return it }
+        return try {
+            ensureSharedBuffers()
+            val opts = Interpreter.Options().apply {
+                setNumThreads(2)
+                setUseXNNPACK(true)
+            }
+            val interp = Interpreter(loadModelMapped(context.applicationContext, POSE_MODEL), opts)
+            val map = HashMap<Int, Any>(interp.outputTensorCount)
+            var lmIdx = 0
+            var presIdx = 1
+            for (i in 0 until interp.outputTensorCount) {
+                val t = interp.getOutputTensor(i)
+                map[i] = ByteBuffer.allocateDirect(t.numBytes()).order(ByteOrder.nativeOrder())
+                val elems = t.numElements()
+                if (elems == 195) lmIdx = i
+                else if (elems == 1) presIdx = i
+            }
+            poseLandmarksIdx = lmIdx
+            posePresenceIdx = presIdx
+            poseOutMap = map
+            poseInterpreter = interp
+            interp
+        } catch (_: Throwable) {
+            poseDisabled = true
+            null
+        }
+    }
+
+    private fun fillInputBuffer(bitmap: Bitmap): Boolean {
+        val inBuf = inputBuf ?: return false
+        val px = argbPixels ?: return false
+        val scaled = runCatching { Bitmap.createScaledBitmap(bitmap, INPUT_SIZE, INPUT_SIZE, true) }.getOrNull()
+            ?: return false
+        return try {
+            scaled.getPixels(px, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
+            inBuf.rewind()
+            for (c in px) {
+                inBuf.putFloat(Color.red(c) / 255f)
+                inBuf.putFloat(Color.green(c) / 255f)
+                inBuf.putFloat(Color.blue(c) / 255f)
+            }
+            inBuf.rewind()
+            true
+        } finally {
+            if (scaled !== bitmap && !scaled.isRecycled) scaled.recycle()
+        }
+    }
+
+    @Synchronized
+    fun analyzePortraitPrecision(
+        context: Context?,
+        bitmap: Bitmap,
+        personBox: AiNormalizedBox? = null
+    ): PortraitPrecisionResult? {
+        if (context == null || bitmap.isRecycled || bitmap.width < 64 || bitmap.height < 64) return null
+
+        val now = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
+        if (now > 0L && (now - lastRunMs) < MIN_INFERENCE_INTERVAL_MS && cachedResult != null) {
+            return cachedResult
+        }
+
+        val roiLeft = ((personBox?.left ?: 0f) - 0.06f).coerceIn(0f, 0.9f)
+        val roiTop = ((personBox?.top ?: 0f) - 0.06f).coerceIn(0f, 0.9f)
+        val roiRight = ((personBox?.right ?: 1f) + 0.06f).coerceIn(roiLeft + 0.1f, 1f)
+        val roiBottom = ((personBox?.bottom ?: 1f) + 0.06f).coerceIn(roiTop + 0.1f, 1f)
+
+        val cropX = (roiLeft * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
+        val cropY = (roiTop * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
+        val cropW = ((roiRight - roiLeft) * bitmap.width).toInt().coerceIn(32, bitmap.width - cropX)
+        val cropH = ((roiBottom - roiTop) * bitmap.height).toInt().coerceIn(32, bitmap.height - cropY)
+
+        val roiBmp = if (personBox != null && (cropW < bitmap.width || cropH < bitmap.height)) {
+            runCatching { Bitmap.createBitmap(bitmap, cropX, cropY, cropW, cropH) }.getOrDefault(bitmap)
+        } else {
+            bitmap
+        }
+
+        return try {
+            if (!fillInputBuffer(roiBmp)) return null
+            val inBuf = inputBuf ?: return null
+
+            var hasFace = false
+            var eyeX = 0.5f
+            var eyeY = 0.33f
+            var ear = 0.28f
+            var isBlinking = false
+
+            ensureFace(context)?.let { faceInterp ->
+                val outMap = faceOutMap ?: return@let
+                outMap.values.forEach { (it as? ByteBuffer)?.rewind() }
+                runCatching {
+                    inBuf.rewind()
+                    faceInterp.runForMultipleInputsOutputs(arrayOf(inBuf), outMap)
+                    val presBuf = outMap[facePresenceIdx] as? ByteBuffer
+                    presBuf?.rewind()
+                    val rawPres = presBuf?.float ?: 0f
+                    val faceScore = if (rawPres in 0f..1f) rawPres else (1f / (1f + exp(-rawPres)))
+                    if (faceScore >= 0.50f) {
+                        val lmBuf = (outMap[faceLandmarksIdx] as? ByteBuffer) ?: return@runCatching
+                        lmBuf.rewind()
+                        val coords = FloatArray(1434)
+                        lmBuf.asFloatBuffer().get(coords)
+                        fun lx(idx: Int) = (coords[idx * 3] / INPUT_SIZE.toFloat()).coerceIn(0f, 1f)
+                        fun ly(idx: Int) = (coords[idx * 3 + 1] / INPUT_SIZE.toFloat()).coerceIn(0f, 1f)
+
+                        val lCx = (lx(LEFT_EYE_OUTER) + lx(LEFT_EYE_INNER)) * 0.5f
+                        val lCy = (ly(LEFT_EYE_TOP) + ly(LEFT_EYE_BOTTOM)) * 0.5f
+                        val rCx = (lx(RIGHT_EYE_OUTER) + lx(RIGHT_EYE_INNER)) * 0.5f
+                        val rCy = (ly(RIGHT_EYE_TOP) + ly(RIGHT_EYE_BOTTOM)) * 0.5f
+
+                        val lW = hypot(lx(LEFT_EYE_OUTER) - lx(LEFT_EYE_INNER), ly(LEFT_EYE_OUTER) - ly(LEFT_EYE_INNER)).coerceAtLeast(1e-4f)
+                        val lH = hypot(lx(LEFT_EYE_TOP) - lx(LEFT_EYE_BOTTOM), ly(LEFT_EYE_TOP) - ly(LEFT_EYE_BOTTOM))
+                        val rW = hypot(lx(RIGHT_EYE_OUTER) - lx(RIGHT_EYE_INNER), ly(RIGHT_EYE_OUTER) - ly(RIGHT_EYE_INNER)).coerceAtLeast(1e-4f)
+                        val rH = hypot(lx(RIGHT_EYE_TOP) - lx(RIGHT_EYE_BOTTOM), ly(RIGHT_EYE_TOP) - ly(RIGHT_EYE_BOTTOM))
+
+                        ear = ((lH / lW) + (rH / rW)) * 0.5f
+                        isBlinking = ear < 0.16f
+                        eyeX = (roiLeft + ((lCx + rCx) * 0.5f) * (roiRight - roiLeft)).coerceIn(0f, 1f)
+                        eyeY = (roiTop + ((lCy + rCy) * 0.5f) * (roiBottom - roiTop)).coerceIn(0f, 1f)
+                        hasFace = true
+                    }
+                }
+            }
+
+            var hasPose = false
+            var posePresence = 0f
+            val jointYs = ArrayList<Float>(CRITICAL_JOINT_INDICES.size)
+            ensurePose(context)?.let { poseInterp ->
+                val outMap = poseOutMap ?: return@let
+                outMap.values.forEach { (it as? ByteBuffer)?.rewind() }
+                runCatching {
+                    inBuf.rewind()
+                    poseInterp.runForMultipleInputsOutputs(arrayOf(inBuf), outMap)
+                    val presBuf = outMap[posePresenceIdx] as? ByteBuffer
+                    presBuf?.rewind()
+                    val rawPres = presBuf?.float ?: 0f
+                    posePresence = if (rawPres in 0f..1f) rawPres else (1f / (1f + exp(-rawPres)))
+                    if (posePresence >= 0.50f) {
+                        val lmBuf = (outMap[poseLandmarksIdx] as? ByteBuffer) ?: return@runCatching
+                        lmBuf.rewind()
+                        val data = FloatArray(195)
+                        lmBuf.asFloatBuffer().get(data)
+                        for (idx in CRITICAL_JOINT_INDICES) {
+                            val base = idx * 5
+                            val rawVis = data[base + 3]
+                            val vis = if (rawVis in 0f..1f) rawVis else (1f / (1f + exp(-rawVis)))
+                            if (vis >= 0.55f) {
+                                val jy = (data[base + 1] / INPUT_SIZE.toFloat()).coerceIn(0f, 1f)
+                                val globalY = (roiTop + jy * (roiBottom - roiTop)).coerceIn(0f, 1f)
+                                jointYs.add(globalY)
+                            }
+                        }
+                        hasPose = true
+                    }
+                }
+            }
+
+            lastRunMs = now
+            if (!hasFace && !hasPose) {
+                cachedResult = null
+                return null
+            }
+            val res = PortraitPrecisionResult(
+                hasFace = hasFace,
+                eyeCenterX = eyeX,
+                eyeCenterY = eyeY,
+                eyeAspectRatio = ear,
+                isBlinking = isBlinking,
+                hasPose = hasPose,
+                visibleJointYs = jointYs,
+                posePresence = posePresence
+            )
+            cachedResult = res
+            res
+        } finally {
+            if (roiBmp !== bitmap && !roiBmp.isRecycled) roiBmp.recycle()
+        }
+    }
+
+    fun refineCropForEyeLockAndJoints(
+        cropBox: AiNormalizedBox,
+        precision: PortraitPrecisionResult
+    ): AiNormalizedBox {
+        val left = cropBox.left.coerceIn(0f, 0.95f)
+        var top = cropBox.top.coerceIn(0f, 0.95f)
+        val right = cropBox.right.coerceIn(left + 0.05f, 1f)
+        var bottom = cropBox.bottom.coerceIn(top + 0.05f, 1f)
+        val height = (bottom - top).coerceAtLeast(0.05f)
+
+        if (precision.hasFace) {
+            val relEyeY = (precision.eyeCenterY - top) / height
+            if (relEyeY in 0.08f..0.75f) {
+                val targetTop = (precision.eyeCenterY - 0.33f * height).coerceIn(0f, 1f - height)
+                val blendedTop = top + (targetTop - top) * 0.55f
+                val delta = blendedTop - top
+                top = (top + delta).coerceIn(0f, 1f - height)
+                bottom = (top + height).coerceIn(top + 0.05f, 1f)
+            }
+        }
+
+        if (precision.hasPose && precision.visibleJointYs.isNotEmpty()) {
+            val margin = 0.035f
+            for (jy in precision.visibleJointYs) {
+                if (abs(bottom - jy) <= margin) {
+                    bottom = if (jy + 0.045f <= 1f) {
+                        max(bottom, jy + 0.045f)
+                    } else {
+                        min(bottom, (jy - 0.045f).coerceAtLeast(top + 0.15f))
+                    }
+                }
+            }
+        }
+
+        return AiNormalizedBox(
+            left = left,
+            top = top,
+            right = right,
+            bottom = bottom.coerceIn(top + 0.05f, 1f)
+        )
+    }
+}

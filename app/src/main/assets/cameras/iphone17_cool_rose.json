@@ -1,0 +1,32 @@
+{
+  "id": "iphone17_cool_rose",
+  "displayName": "iPhone 17 Rose",
+  "category": "photographic-style",
+  "look": {
+    "lutPath": "luts/iphone17_cool_rose.cube",
+    "filmCurve": 0.0,
+    "contrast": 1.0,
+    "saturation": 1.0,
+    "bloom": 0.04,
+    "fringing": 0.0,
+    "shadowTintR": 0.0,
+    "shadowTintG": 0.0,
+    "shadowTintB": 0.0,
+    "shadowTintStrength": 0.0,
+    "highlightTintR": 0.0,
+    "highlightTintG": 0.0,
+    "highlightTintB": 0.0,
+    "highlightTintStrength": 0.0,
+    "softFocus": 0.0,
+    "milkyMix": 0.0,
+    "grainStrength": 0.0,
+    "grainChroma": 0.0,
+    "grainSize": 0.25,
+    "highlightRolloff": 0.06,
+    "fade": 0.0,
+    "vignette": 1.0,
+    "dust": 0.0,
+    "scratch": 0.0,
+    "lightLeak": 0.0
+  }
+}

@@ -95,7 +95,8 @@ class CameraProfileRegistryTest {
 
     @Test
     fun `only the pass-through look reports as pass-through`() {
-        assertTrue(registry.isPassThrough(FilmPreset.NORMAL.profileId))
+        // v6.1.0: Standard base ('normal') carries luts/iphone17_warm_base.cube
+        assertFalse(registry.isPassThrough(FilmPreset.NORMAL.profileId))
         for (preset in FilmPreset.entries) {
             if (preset == FilmPreset.NORMAL) continue
             assertFalse(

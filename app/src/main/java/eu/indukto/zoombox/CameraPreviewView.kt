@@ -387,7 +387,7 @@ fun CameraPreviewView(
                         androidx.camera.core.resolutionselector.ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE
                     )
                     .setResolutionFilter { supportedSizes, _ ->
-                        val maxOptimalPixels = 16_500_000L
+                        val maxOptimalPixels = 52_000_000L
                         val sortedDesc = supportedSizes.sortedByDescending { it.width.toLong() * it.height.toLong() }
                         val optimal = sortedDesc.filter { it.width.toLong() * it.height.toLong() <= maxOptimalPixels }
                         if (optimal.isNotEmpty()) {

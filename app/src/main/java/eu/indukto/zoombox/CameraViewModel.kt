@@ -2203,6 +2203,21 @@ class CameraViewModel @JvmOverloads constructor(
             } else {
                 (1f / boxWidthFraction.coerceIn(0.15f, 1.0f)).coerceIn(1.0f, 6.0f)
             }
+            // v6.2.0 Zero-DCE Neural Night / Low-Light Enhancement (15 MP full-res gain map, dark scenes only)
+            val nightResult = try {
+                eu.indukto.zoombox.color.NeuralLowLightEngine.enhanceNightCapture(context, finalBitmap)
+            } catch (e: OutOfMemoryError) {
+                Log.w("CameraViewModel", "Neural Night skipped due to low memory", e)
+                finalBitmap
+            } catch (e: Exception) {
+                Log.w("CameraViewModel", "Neural Night failed; keeping original", e)
+                finalBitmap
+            }
+            if (nightResult !== finalBitmap) {
+                finalBitmap.recycle()
+                finalBitmap = nightResult
+            }
+
             val hdrResult = try {
                 AiHdrEnhancer.enhance(
                     finalBitmap,
@@ -2220,9 +2235,57 @@ class CameraViewModel @JvmOverloads constructor(
                 finalBitmap.recycle()
                 finalBitmap = hdrResult
             }
+            // v6.2.0 Qualcomm QuickSRNetLarge 4x Neural Super-Resolution (digital zoom >= 1.5x or tight crop)
+            val srResult = try {
+                eu.indukto.zoombox.color.NeuralSuperResEngine.enhanceZoomedCapture(
+                    context = context,
+                    bitmap = finalBitmap,
+                    residualDigitalZoom = residualDigitalZoom
+                )
+            } catch (e: OutOfMemoryError) {
+                Log.w("CameraViewModel", "Neural Super-Res skipped due to low memory", e)
+                finalBitmap
+            } catch (e: Exception) {
+                Log.w("CameraViewModel", "Neural Super-Res failed; keeping original", e)
+                finalBitmap
+            }
+            if (srResult !== finalBitmap) {
+                finalBitmap.recycle()
+                finalBitmap = srResult
+            }
+
+            // v6.2.0 Zero-Copy MediaPipe 6-Class Semantic Skin Protection + Optical Micro-Contrast
+            val skinMask = try {
+                eu.indukto.zoombox.color.SemanticPortraitRefiner.extractSkinMask(context, finalBitmap)
+            } catch (_: Throwable) { null }
+            val crispResult = try {
+                eu.indukto.zoombox.color.OpticalMicroContrastEngine.enhanceInPlace(
+                    source = finalBitmap,
+                    skinMask = skinMask
+                )
+            } catch (e: OutOfMemoryError) {
+                Log.w("CameraViewModel", "Micro-contrast skipped due to low memory", e)
+                finalBitmap
+            } catch (e: Exception) {
+                Log.w("CameraViewModel", "Micro-contrast failed; keeping original", e)
+                finalBitmap
+            }
+            if (crispResult !== finalBitmap) {
+                finalBitmap.recycle()
+                finalBitmap = crispResult
+            }
         }
 
-        if (currentLut != null || renderParams.needsProcessing) {
+        // v6.1.0 Apple-Style Adaptive Warmth Guard: prevents double-yellow under 2700K indoor bulbs
+        // while keeping daylight/cloudy shots at 100% pure iPhone 17 Ideal Warm Standard.
+        val guardedRenderParams = eu.indukto.zoombox.color.AdaptiveWarmthGuard.applyToRenderParams(
+            bitmap = finalBitmap,
+            lookId = lookId,
+            userTemperature = _temperature.value,
+            params = renderParams
+        )
+
+        if (currentLut != null || guardedRenderParams.needsProcessing) {
             // Fresh organic grain per shutter press: the seed re-keys
             // the grain field on both back-ends so consecutive shots
             // never repeat the same speckle. Bounded to MAX_GRAIN_SEED
@@ -2238,7 +2301,7 @@ class CameraViewModel @JvmOverloads constructor(
                 val gpu = try {
                     gpuCaptureProcessor.process(
                         finalBitmap,
-                        renderParams,
+                        guardedRenderParams,
                         lut = currentLut,
                         grainSeed = grainSeed
                     )
@@ -2247,13 +2310,13 @@ class CameraViewModel @JvmOverloads constructor(
                     null
                 }
                 gpu ?: finalBitmap.applyRetroFilter(
-                    renderParams,
+                    guardedRenderParams,
                     lut = currentLut,
                     grainSeed = grainSeed
                 )
             } else {
                 finalBitmap.applyRetroFilter(
-                    renderParams,
+                    guardedRenderParams,
                     lut = currentLut,
                     grainSeed = grainSeed
                 )

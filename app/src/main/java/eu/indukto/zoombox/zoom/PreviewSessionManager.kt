@@ -264,7 +264,7 @@ class PreviewSessionManager(
         preferLogicalForOpticalZoom: Boolean = false,
         allowHighQualityStillIsp: Boolean = true,
         prefer60FpsPreview: Boolean = false,
-        maxOptimalCapturePixels: Long = 16_500_000L
+        maxOptimalCapturePixels: Long = 52_000_000L
     ): BindResult? {
         val rotation = context.displayRotation
 
@@ -558,7 +558,7 @@ class PreviewSessionManager(
      * native output with zero OOM and full ISP HDR), falling back cleanly to larger sizes
      * only if a sensor has no <=16.5MP 4:3 output.
      */
-    private fun buildStillResolutionSelector(maxOptimalPixels: Long = 16_500_000L): ResolutionSelector {
+    private fun buildStillResolutionSelector(maxOptimalPixels: Long = 52_000_000L): ResolutionSelector {
         return ResolutionSelector.Builder()
             .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
             .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
@@ -609,6 +609,7 @@ class PreviewSessionManager(
         // default so Exynos/Samsung/Snapdragon ISPs preserve sharp texture & native contrast
         // instead of applying smudgy watercolor denoise or flat single-frame tone curves.
         applyEdgeMode(extender, characteristics, preferHighQuality = allowHighQualityStillIsp)
+        applyStillMinimalNoiseReduction(extender, characteristics, allowHighQualityStillIsp)
         applyHotPixelMode(extender, characteristics, preferHighQuality = allowHighQualityStillIsp)
         applyOisMode(extender, characteristics)
         applyDistortionCorrection(extender, characteristics, preferHighQuality = allowHighQualityStillIsp)
@@ -689,6 +690,30 @@ class PreviewSessionManager(
             else -> return
         }
         setOptionSafe(extender, CaptureRequest.EDGE_MODE, chosen)
+    }
+
+    /**
+     * Prevents Samsung Exynos / Android Camera2 HAL from smearing fine textures into
+     * overly smooth watercolor ("terlalu halus") during still capture. Requests
+     * NOISE_REDUCTION_MODE_MINIMAL when advertised by the sensor, keeping sharp optical detail.
+     */
+    private fun <T> applyStillMinimalNoiseReduction(
+        extender: Camera2Interop.Extender<T>,
+        characteristics: CameraCharacteristics,
+        preferCrispDetail: Boolean
+    ) {
+        if (!preferCrispDetail) return
+        val modes = characteristics.get(
+            CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES
+        ) ?: return
+        val chosen = when {
+            modes.contains(CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL) ->
+                CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
+            modes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) ->
+                CaptureRequest.NOISE_REDUCTION_MODE_FAST
+            else -> return
+        }
+        setOptionSafe(extender, CaptureRequest.NOISE_REDUCTION_MODE, chosen)
     }
 
     private fun applyNoiseReductionMode(
@@ -852,7 +877,7 @@ class PreviewSessionManager(
         isFrontCamera: Boolean,
         flashMode: Int = 0,
         prefer60FpsPreview: Boolean = false,
-        maxOptimalCapturePixels: Long = 16_500_000L,
+        maxOptimalCapturePixels: Long = 52_000_000L,
         allowHighQualityStillIsp: Boolean = true
     ): BindResult? {
         val rotation = context.displayRotation

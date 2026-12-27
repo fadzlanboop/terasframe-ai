@@ -51,3 +51,6 @@
     public static int i(...);
 }
 
+# Keep LiteRT / TensorFlow Lite JNI & Interpreter classes in minified release builds
+-keep class org.tensorflow.lite.** { *; }
+-dontwarn org.tensorflow.lite.**

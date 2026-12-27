@@ -1,5 +1,6 @@
 package eu.indukto.zoombox.ai
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import java.io.File
@@ -80,5 +81,49 @@ object AiBestShotSelector {
             }
         }
         return bestFile
+    }
+
+    /**
+     * Hybrid Best-Shot Selector (v5.2): combines Laplacian sharpness (65%)
+     * with on-device NIMA aesthetic score (35%) when Context is available.
+     * Deletes lower-scoring burst frames immediately to save storage.
+     */
+    fun pickBestShotAndClean(candidates: List<File>, context: Context?): File {
+        if (candidates.size <= 1) return candidates.first()
+        if (context == null) return pickSharpestAndClean(candidates)
+        val sharpnessScores = candidates.map { scoreFileSharpness(it).coerceAtLeast(0.0) }
+        val maxSharp = (sharpnessScores.maxOrNull() ?: 1.0).coerceAtLeast(1.0)
+        var bestIdx = 0
+        var bestTotal = -1.0
+        for (i in candidates.indices) {
+            val file = candidates[i]
+            val normSharp = sharpnessScores[i] / maxSharp
+            var aesNorm = 0.5
+            var techNorm = 0.5
+            if (file.exists() && file.length() > 0L) {
+                val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
+                val bmp = runCatching { BitmapFactory.decodeFile(file.absolutePath, opts) }.getOrNull()
+                if (bmp != null) {
+                    try {
+                        val aes = NimaAestheticScorer.scoreBitmap(context, bmp)
+                        val tech = NimaTechnicalScorer.scoreBitmap(context, bmp)
+                        aesNorm = ((aes ?: 5.0f) / 10.0f).toDouble().coerceIn(0.0, 1.0)
+                        techNorm = ((tech ?: aes ?: 5.0f) / 10.0f).toDouble().coerceIn(0.0, 1.0)
+                    } finally {
+                        bmp.recycle()
+                    }
+                }
+            }
+            val combined = normSharp * 0.50 + aesNorm * 0.30 + techNorm * 0.20
+            if (combined > bestTotal) {
+                bestTotal = combined
+                bestIdx = i
+            }
+        }
+        val winner = candidates[bestIdx]
+        for (i in candidates.indices) {
+            if (i != bestIdx) runCatching { candidates[i].delete() }
+        }
+        return winner
     }
 }

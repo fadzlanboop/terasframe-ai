@@ -3294,8 +3294,11 @@ fun CameraActiveScreen(
 
             var prevTrackYaw = latestLevelForMotion.yawDegrees
             var prevTrackPitch = latestLevelForMotion.pitchDegrees
+            var thermalSkipToggle = false
             while (true) {
-                kotlinx.coroutines.delay(90)
+                val compatDelay = eu.indukto.zoombox.ai.DeviceCompatProfile.detectTier(aiContext).preferredAiIntervalMs
+                val thermalTier = eu.indukto.zoombox.ai.ThermalAiGovernor.selectTier(aiContext)
+                kotlinx.coroutines.delay(maxOf(compatDelay, thermalTier.inferenceIntervalMs))
                 val liveSnap = snapshotProviderRef.value?.invoke() ?: continue
                 val curTrackLvl = latestLevelForMotion
                 var dYaw = curTrackLvl.yawDegrees - prevTrackYaw
@@ -3309,15 +3312,24 @@ fun CameraActiveScreen(
                 val approxVfov = (approxHfov * 4f / 3f).coerceIn(10f, 120f)
                 val gyroDx = (-dYaw / approxHfov).coerceIn(-0.30f, 0.30f)
                 val gyroDy = (dPitch / approxVfov).coerceIn(-0.30f, 0.30f)
+                // Motion-gated thermal saver: when warm/hot and camera is steady, skip alternating visual passes & rely on zero-heat 3D Gyro
+                if (!thermalTier.allowHeavyBackgroundModels && kotlin.math.abs(dYaw) < 0.35f && kotlin.math.abs(dPitch) < 0.35f) {
+                    thermalSkipToggle = !thermalSkipToggle
+                    if (thermalSkipToggle) continue
+                }
                 val tracked = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                     runCatching { subjectTracker.track(liveSnap, gyroDx, gyroDy) }.getOrNull()
                 }
                 if (tracked != null && tracked.confidence >= 0.84f) {
+                    val prevCx = aiFramingState.trackedCenterX ?: tracked.centerX
+                    val prevCy = aiFramingState.trackedCenterY ?: tracked.centerY
+                    val prevW = aiFramingState.trackedWidth ?: tracked.boxWidth
+                    val prevH = aiFramingState.trackedHeight ?: tracked.boxHeight
                     aiFramingState = aiFramingState.copy(
-                        trackedCenterX = tracked.centerX,
-                        trackedCenterY = tracked.centerY,
-                        trackedWidth = tracked.boxWidth,
-                        trackedHeight = tracked.boxHeight
+                        trackedCenterX = eu.indukto.zoombox.ai.HeroSubjectRanker.stabilizeBoxValue(prevCx, tracked.centerX),
+                        trackedCenterY = eu.indukto.zoombox.ai.HeroSubjectRanker.stabilizeBoxValue(prevCy, tracked.centerY),
+                        trackedWidth = eu.indukto.zoombox.ai.HeroSubjectRanker.stabilizeBoxValue(prevW, tracked.boxWidth),
+                        trackedHeight = eu.indukto.zoombox.ai.HeroSubjectRanker.stabilizeBoxValue(prevH, tracked.boxHeight)
                     )
                 }
             }
@@ -3748,20 +3760,20 @@ fun CameraActiveScreen(
             // Right: 4 ultra-clean icons — Grid 3x3, Flash, Film Look, and ••• Feature Hub
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 IconButton(
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         viewModel.toggleGridLines()
                     },
-                    modifier = Modifier.size(36.dp).testTag("grid_overlay_button")
+                    modifier = Modifier.size(44.dp).testTag("grid_overlay_button")
                 ) {
                     Icon(
                         imageVector = if (showGridLines) Icons.Rounded.GridOn else Icons.Rounded.GridOff,
                         contentDescription = stringResource(R.string.grid_label),
                         tint = if (showGridLines) Color(0xFFFFD60A) else Color.White.copy(alpha = 0.84f),
-                        modifier = Modifier.size(20.dp).rotate(animatedControlAngle)
+                        modifier = Modifier.size(23.dp).rotate(animatedControlAngle)
                     )
                 }
 
@@ -3770,7 +3782,7 @@ fun CameraActiveScreen(
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         viewModel.toggleFlash()
                     },
-                    modifier = Modifier.size(38.dp).testTag("flash_toggle_button")
+                    modifier = Modifier.size(44.dp).testTag("flash_toggle_button")
                 ) {
                     Icon(
                         imageVector = when (flashMode) {
@@ -3780,7 +3792,7 @@ fun CameraActiveScreen(
                         },
                         contentDescription = stringResource(R.string.flash_label),
                         tint = if (flashMode == 2) Color.White.copy(alpha = 0.88f) else Color(0xFFFFD60A),
-                        modifier = Modifier.size(21.dp).rotate(animatedControlAngle)
+                        modifier = Modifier.size(24.dp).rotate(animatedControlAngle)
                     )
                 }
 
@@ -3789,14 +3801,14 @@ fun CameraActiveScreen(
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         showPresetPicker = true
                     },
-                    modifier = Modifier.size(38.dp).testTag("preset_picker_button")
+                    modifier = Modifier.size(44.dp).testTag("preset_picker_button")
                 ) {
                     val hasCustomLook = activeLookIdTop != "normal" && activeLookIdTop != "standard"
                     Icon(
                         imageVector = Icons.Rounded.FilterVintage,
                         contentDescription = "Film Look",
                         tint = if (hasCustomLook) Color(0xFFFFD60A) else Color.White.copy(alpha = 0.88f),
-                        modifier = Modifier.size(21.dp).rotate(animatedControlAngle)
+                        modifier = Modifier.size(24.dp).rotate(animatedControlAngle)
                     )
                 }
 
@@ -3805,7 +3817,7 @@ fun CameraActiveScreen(
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         showFeatureHubSheet = true
                     },
-                    modifier = Modifier.size(38.dp).testTag("feature_hub_button")
+                    modifier = Modifier.size(44.dp).testTag("feature_hub_button")
                 ) {
                     val hasActiveProTool = aiFramingState.autoShutterEnabled ||
                         ghostState.bitmap != null ||
@@ -3815,7 +3827,7 @@ fun CameraActiveScreen(
                         imageVector = Icons.Rounded.MoreHoriz,
                         contentDescription = "Fitur & Pro",
                         tint = if (hasActiveProTool) Color(0xFFFFD60A) else Color.White,
-                        modifier = Modifier.size(23.dp).rotate(animatedControlAngle)
+                        modifier = Modifier.size(26.dp).rotate(animatedControlAngle)
                     )
                 }
             }
@@ -4480,7 +4492,7 @@ fun CameraActiveScreen(
                                             onCaptured = { frame2 ->
                                                 aiScope.launch {
                                                     val winner = withContext(Dispatchers.Default) {
-                                                        AiBestShotSelector.pickSharpestAndClean(listOf(frame1, frame2))
+                                                        AiBestShotSelector.pickBestShotAndClean(listOf(frame1, frame2), aiContext)
                                                     }
                                                     finalizeCapturedFile(winner)
                                                 }
@@ -4692,9 +4704,9 @@ fun CameraActiveScreen(
                 .height(deckSpaceBelowVf)
                 .background(Color.Black)
                 .navigationBarsPadding()
-                .padding(top = 12.dp, bottom = 26.dp),
+                .padding(top = 8.dp, bottom = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.SpaceEvenly
+            verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically)
         ) {
             // Optional Pose Selector Strip (only visible when user taps Pose icon)
             if (aiFramingState.showPoseStrip) {
@@ -4724,7 +4736,7 @@ fun CameraActiveScreen(
             Text(
                 text = hintText,
                 color = hintColor,
-                fontSize = 12.sp,
+                fontSize = 13.5.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1
             )
@@ -4734,7 +4746,7 @@ fun CameraActiveScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 34.dp),
+                    .padding(horizontal = 24.dp),
                 contentAlignment = Alignment.Center
             ) {
                 // Far Left (above Gallery): Auto Jepret quick toggle
@@ -4742,7 +4754,7 @@ fun CameraActiveScreen(
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterStart)
-                        .size(40.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
                         .background(if (autoOn) Color(0xFFFFD60A).copy(alpha = 0.18f) else Color(0xFF161619))
                         .border(
@@ -4763,25 +4775,25 @@ fun CameraActiveScreen(
                     Icon(
                         imageVector = Icons.Rounded.Bolt,
                         contentDescription = "Auto Jepret",
-                        tint = if (autoOn) Color(0xFFFFD60A) else Color.White.copy(alpha = 0.86f),
-                        modifier = Modifier.size(20.dp).rotate(animatedControlAngle)
+                        tint = if (autoOn) Color(0xFFFFD60A) else Color.White.copy(alpha = 0.90f),
+                        modifier = Modifier.size(24.dp).rotate(animatedControlAngle)
                     )
                 }
 
                 // Center Capsule (above Shutter): Timer + Pose + Your Frame
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(22.dp))
+                        .clip(RoundedCornerShape(26.dp))
                         .background(Color(0xFF161619))
-                        .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(22.dp))
-                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(26.dp))
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     // Timer
                     Box(
                         modifier = Modifier
-                            .size(34.dp)
+                            .size(44.dp)
                             .clip(CircleShape)
                             .background(if (selfTimerMode != 0) Color(0xFFFFD60A).copy(alpha = 0.18f) else Color.Transparent)
                             .clickable {
@@ -4795,8 +4807,8 @@ fun CameraActiveScreen(
                             Icon(
                                 imageVector = Icons.Rounded.Timer,
                                 contentDescription = stringResource(R.string.timer_off_label),
-                                tint = Color.White.copy(alpha = 0.86f),
-                                modifier = Modifier.size(19.dp).rotate(animatedControlAngle)
+                                tint = Color.White.copy(alpha = 0.90f),
+                                modifier = Modifier.size(23.dp).rotate(animatedControlAngle)
                             )
                         } else {
                             Text(
@@ -4812,7 +4824,7 @@ fun CameraActiveScreen(
                     val poseActive = aiFramingState.showPoseStrip || aiFramingState.activePoseIndex >= 0
                     Box(
                         modifier = Modifier
-                            .size(34.dp)
+                            .size(44.dp)
                             .clip(CircleShape)
                             .background(if (poseActive) Color(0xFFFFD60A).copy(alpha = 0.18f) else Color.Transparent)
                             .clickable {
@@ -4831,8 +4843,8 @@ fun CameraActiveScreen(
                         Icon(
                             imageVector = Icons.Rounded.AccessibilityNew,
                             contentDescription = "Pose",
-                            tint = if (poseActive) Color(0xFFFFD60A) else Color.White.copy(alpha = 0.86f),
-                            modifier = Modifier.size(20.dp).rotate(animatedControlAngle)
+                            tint = if (poseActive) Color(0xFFFFD60A) else Color.White.copy(alpha = 0.90f),
+                            modifier = Modifier.size(24.dp).rotate(animatedControlAngle)
                         )
                     }
 
@@ -4840,7 +4852,7 @@ fun CameraActiveScreen(
                     val yourFrameActive = aiFramingState.stage == AiFlowStage.DRAW_YOUR_FRAME
                     Box(
                         modifier = Modifier
-                            .size(34.dp)
+                            .size(44.dp)
                             .clip(CircleShape)
                             .background(if (yourFrameActive) Color(0xFFFFD60A).copy(alpha = 0.18f) else Color.Transparent)
                             .clickable {
@@ -4854,8 +4866,8 @@ fun CameraActiveScreen(
                         Icon(
                             imageVector = Icons.Rounded.CropFree,
                             contentDescription = "Your Frame",
-                            tint = if (yourFrameActive) Color(0xFFFFD60A) else Color.White.copy(alpha = 0.86f),
-                            modifier = Modifier.size(19.dp).rotate(animatedControlAngle)
+                            tint = if (yourFrameActive) Color(0xFFFFD60A) else Color.White.copy(alpha = 0.90f),
+                            modifier = Modifier.size(23.dp).rotate(animatedControlAngle)
                         )
                     }
                 }
@@ -4865,7 +4877,7 @@ fun CameraActiveScreen(
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
-                        .size(40.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
                         .background(if (pickActive) Color(0xFFFFD60A).copy(alpha = 0.18f) else Color(0xFF161619))
                         .border(
@@ -4884,8 +4896,8 @@ fun CameraActiveScreen(
                     Icon(
                         imageVector = Icons.Rounded.CenterFocusStrong,
                         contentDescription = "Pilih Objek",
-                        tint = if (pickActive) Color(0xFFFFD60A) else Color.White.copy(alpha = 0.86f),
-                        modifier = Modifier.size(20.dp).rotate(animatedControlAngle)
+                        tint = if (pickActive) Color(0xFFFFD60A) else Color.White.copy(alpha = 0.90f),
+                        modifier = Modifier.size(24.dp).rotate(animatedControlAngle)
                     )
                 }
             }
@@ -4894,17 +4906,17 @@ fun CameraActiveScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 32.dp, vertical = 4.dp),
+                    .padding(horizontal = 24.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center
             ) {
                 // Left: Clean rounded-square Gallery thumbnail
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterStart)
-                        .size(50.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .size(58.dp)
+                        .clip(RoundedCornerShape(15.dp))
                         .background(Color(0xFF18181B))
-                        .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(12.dp))
+                        .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(15.dp))
                         .clickable {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             if (capturedPhotos.isNotEmpty()) viewModel.setSelectedPhoto(capturedPhotos.first())
@@ -4925,8 +4937,8 @@ fun CameraActiveScreen(
                         Icon(
                             imageVector = Icons.Rounded.PhotoLibrary,
                             contentDescription = stringResource(R.string.no_photos_label),
-                            tint = Color.White.copy(alpha = 0.45f),
-                            modifier = Modifier.size(21.dp).rotate(animatedControlAngle)
+                            tint = Color.White.copy(alpha = 0.55f),
+                            modifier = Modifier.size(25.dp).rotate(animatedControlAngle)
                         )
                     }
                 }
@@ -4940,7 +4952,7 @@ fun CameraActiveScreen(
                 )
                 Box(
                     modifier = Modifier
-                        .size(76.dp)
+                        .size(78.dp)
                         .background(Color.Black, CircleShape)
                         .border(if (isAiLockedShutter) 4.dp else 3.5.dp, shutterRingColor, CircleShape)
                         .padding(5.dp)
@@ -5001,7 +5013,7 @@ fun CameraActiveScreen(
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
-                        .size(52.dp)
+                        .size(58.dp)
                         .clip(CircleShape)
                         .background(
                             if (isAiActiveBtn) Color(0xFF1F1F23) else Color(0xFF282008)
@@ -5036,7 +5048,7 @@ fun CameraActiveScreen(
                         imageVector = if (isAiActiveBtn) Icons.Rounded.Close else Icons.Rounded.AutoAwesome,
                         contentDescription = if (isAiActiveBtn) "Keluar AI" else "AI Frame",
                         tint = if (isAiActiveBtn) Color.White else Color(0xFFFFD60A),
-                        modifier = Modifier.size(24.dp).rotate(animatedControlAngle)
+                        modifier = Modifier.size(27.dp).rotate(animatedControlAngle)
                     )
                 }
             }
@@ -5707,10 +5719,10 @@ private fun FramedZoomPillBar(
     val haptic = LocalHapticFeedback.current
     Row(
         modifier = Modifier
-            .clip(RoundedCornerShape(22.dp))
-            .background(Color.Black.copy(alpha = 0.56f))
-            .border(0.8.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(22.dp))
-            .padding(horizontal = 6.dp, vertical = 4.dp),
+            .clip(RoundedCornerShape(26.dp))
+            .background(Color.Black.copy(alpha = 0.60f))
+            .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(26.dp))
+            .padding(horizontal = 8.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(2.dp)
     ) {
@@ -5749,7 +5761,7 @@ private fun FramedZoomPillBar(
         }
         Box(
             modifier = Modifier
-                .size(28.dp)
+                .size(36.dp)
                 .clip(CircleShape)
                 .clickable(onClick = onFlipCamera)
                 .testTag("camera_flip_button"),
@@ -5758,8 +5770,8 @@ private fun FramedZoomPillBar(
             Icon(
                 imageVector = Icons.Rounded.FlipCameraAndroid,
                 contentDescription = stringResource(R.string.flip_camera_label),
-                tint = Color.White.copy(alpha = 0.90f),
-                modifier = Modifier.size(16.dp).rotate(controlAngle)
+                tint = Color.White.copy(alpha = 0.94f),
+                modifier = Modifier.size(20.dp).rotate(controlAngle)
             )
         }
     }
@@ -5776,13 +5788,13 @@ private fun FramedZoomChip(
             .clip(CircleShape)
             .background(if (selected) Color(0xFFFFD60A).copy(alpha = 0.18f) else Color.Transparent)
             .clickable(onClick = onClick)
-            .padding(horizontal = 9.dp, vertical = 5.dp),
+            .padding(horizontal = 12.dp, vertical = 7.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = label,
-            color = if (selected) Color(0xFFFFD60A) else Color.White.copy(alpha = 0.80f),
-            fontSize = 12.sp,
+            color = if (selected) Color(0xFFFFD60A) else Color.White.copy(alpha = 0.88f),
+            fontSize = 13.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
         )
     }

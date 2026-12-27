@@ -73,19 +73,19 @@ data class AdaptiveHdrProfile(
         // v4.0.0 Pure Optical Film-Grade Calibration (crisp native micro-contrast,
         // deep clean shadows without haze, natural backlit highlight roll-off, ZERO blur/denoise)
         val FLAGSHIP = AdaptiveHdrProfile(
-            shadowLift = 0.025f,
-            highlightPull = 0.08f,
-            clarityStrength = 0.09f,
-            baseSharpStrength = 0.16f,
-            zoomSharpStrength = 0.28f,
-            sCurveBlend = 0.10f,
-            vibranceStrength = 0.04f,
+            shadowLift = 0.03f,
+            highlightPull = 0.09f,
+            clarityStrength = 0.16f,
+            baseSharpStrength = 0.30f,
+            zoomSharpStrength = 0.44f,
+            sCurveBlend = 0.11f,
+            vibranceStrength = 0.05f,
             denoiseOnBase = false,
             denoiseOnZoom = false,
             denoiseRangeSigma = 0.010f,
-            maxUpscaleEdge = 2048,
-            targetZoomedEdge = 1440,
-            skipCpuHdrAboveMegapixels = 18.0f
+            maxUpscaleEdge = 2560,
+            targetZoomedEdge = 1600,
+            skipCpuHdrAboveMegapixels = 26.0f
         )
 
         val MIDRANGE = AdaptiveHdrProfile(
@@ -193,7 +193,7 @@ data class DeviceHardwareProfile(
             supportsHighQualityStillIsp = true,
             preferLogicalMultiCamOpticalZoom = false,
             totalRamGb = 6,
-            maxOptimalCapturePixels = 16_500_000L,
+            maxOptimalCapturePixels = 52_000_000L,
             hdrProfile = AdaptiveHdrProfile.MIDRANGE
         )
     }
@@ -438,7 +438,12 @@ object DeviceHardwareProfiler {
                 hwLevel == CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_3 ||
                 hwLevel == CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_FULL
 
+            val modelUpper = Build.MODEL.orEmpty().uppercase(Locale.US)
+            val isSamsungA56 = modelUpper.startsWith("SM-A566") || modelUpper.contains("A56")
+
             val tier = when {
+                // Dedicated first-class priority for Samsung Galaxy A56 (12GB RAM / 256GB / 50MP OIS)
+                isSamsungA56 -> HardwareTier.FLAGSHIP
                 // Flagship silicon + at least 6GB RAM + any real pro camera signal OR >=12GB RAM
                 socTier == SocTier.FLAGSHIP && totalRamGb >= 6 && (hasProCameraSignal || totalRamGb >= 12 || hasFastAperture) ->
                     HardwareTier.FLAGSHIP
@@ -505,7 +510,7 @@ object DeviceHardwareProfiler {
                 supportsHighQualityStillIsp = supportsHqStill,
                 preferLogicalMultiCamOpticalZoom = preferLogicalOptical,
                 totalRamGb = totalRamGb,
-                maxOptimalCapturePixels = if (totalRamGb <= 4) 13_500_000L else 16_500_000L,
+                maxOptimalCapturePixels = computeOptimalCapturePixels(isSamsungA56 = isSamsungA56, totalRamGb = totalRamGb),
                 hdrProfile = hdrProfile,
                 ecosystemMode = ecosystemMode,
                 hasUltrawide = hasUltrawide,
@@ -527,5 +532,17 @@ object DeviceHardwareProfiler {
             Log.w(TAG, "Hardware probe fallback to default", e)
             DeviceHardwareProfile.DEFAULT
         }
+    }
+
+    /**
+     * Pure JVM-testable still-capture megapixel budget:
+     * - Samsung Galaxy A56 (12GB/256GB, 50MP sensor) & >=10GB RAM phones: unlock full 50MP (52MP ceiling)
+     * - 6-8GB RAM phones: up to 24MP (25MP ceiling)
+     * - <=4GB RAM entry phones: safe 12MP (13.5MP ceiling, zero OOM)
+     */
+    fun computeOptimalCapturePixels(isSamsungA56: Boolean, totalRamGb: Int): Long = when {
+        isSamsungA56 || totalRamGb >= 10 -> 52_000_000L
+        totalRamGb >= 6 -> 25_000_000L
+        else -> 13_500_000L
     }
 }

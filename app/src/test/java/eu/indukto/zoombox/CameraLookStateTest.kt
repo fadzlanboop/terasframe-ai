@@ -34,7 +34,8 @@ class CameraLookStateTest {
         val vm = viewModel()
 
         assertEquals(FilmPreset.NORMAL.profileId, vm.activeLookId.value)
-        assertTrue(vm.isPassThroughLook(vm.activeLookId.value))
+        // v6.1.0: Standard base ('normal') uses iPhone 17 Ideal Warm Standard LUT (not pass-through)
+        assertFalse(vm.isPassThroughLook(vm.activeLookId.value))
     }
 
     @Test

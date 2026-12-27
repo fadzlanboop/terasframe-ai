@@ -50,6 +50,11 @@ class CameraProfileRegistry(
          */
         private val BUNDLED_ORDER: List<String> = listOf(
             "normal",
+            "iphone17_warm_gold",
+            "iphone17_amber",
+            "iphone17_rich_contrast",
+            "iphone17_neutral_clean",
+            "iphone17_cool_rose",
             "warm_portrait",
             "fxn_daily",
             "golden_200",

@@ -58,8 +58,16 @@ class Yolo11LiteRtDetector(context: Context) {
     private var argbPixels: IntArray? = null
     private var inputBuffer: ByteBuffer? = null
     private var outputBuffer: ByteBuffer? = null
+    private var outputBuffer2: ByteBuffer? = null
+    private var isDualOutput: Boolean = false
+    private var output2DataType: DataType = DataType.FLOAT32
+    private var output2Scale: Float = 1f
+    private var output2ZeroPoint: Int = 0
+    private var output2Dim1: Int = 80
+    private var output2Dim2: Int = 8400
 
     companion object {
+        private const val MODEL_ASSET_PRIMARY = "yolo11m_int8.tflite"
         private const val MODEL_ASSET = "yolo11n_int8.tflite"
         private const val LOW_CONF_THRESHOLD = 0.14f // ByteTrack Stage-2 floor
         private const val NMS_IOU_THRESHOLD = 0.55f
@@ -73,7 +81,14 @@ class Yolo11LiteRtDetector(context: Context) {
         if (disabled) return null
         interpreter?.let { return it }
         return try {
-            val modelBuf = loadModelMapped(appContext, MODEL_ASSET)
+            val tier = DeviceCompatProfile.detectTier(appContext)
+            val preferMedium = tier != DeviceCompatProfile.DeviceTier.GLOBAL_LOW_RAM
+            val modelBuf = if (preferMedium) {
+                runCatching { loadModelMapped(appContext, MODEL_ASSET_PRIMARY) }
+                    .getOrElse { loadModelMapped(appContext, MODEL_ASSET) }
+            } else {
+                loadModelMapped(appContext, MODEL_ASSET)
+            }
             val opts = Interpreter.Options().apply {
                 setNumThreads(4)
                 setUseXNNPACK(true)
@@ -125,6 +140,25 @@ class Yolo11LiteRtDetector(context: Context) {
             outputBuffer = ByteBuffer.allocateDirect(1 * outputDim1 * outputDim2 * outBytesPerElem)
                 .order(ByteOrder.nativeOrder())
 
+            isDualOutput = interp.outputTensorCount >= 2
+            if (isDualOutput) {
+                val out2 = interp.getOutputTensor(1)
+                val out2Shape = out2.shape()
+                if (out2Shape.size == 3) {
+                    output2Dim1 = out2Shape[1]
+                    output2Dim2 = out2Shape[2]
+                }
+                output2DataType = out2.dataType()
+                val q2 = out2.quantizationParams()
+                if (q2.scale > 0f) {
+                    output2Scale = q2.scale
+                    output2ZeroPoint = q2.zeroPoint
+                }
+                val out2Bytes = if (output2DataType == DataType.FLOAT32) 4 else 1
+                outputBuffer2 = ByteBuffer.allocateDirect(1 * output2Dim1 * output2Dim2 * out2Bytes)
+                    .order(ByteOrder.nativeOrder())
+            }
+
             interpreter = interp
             interp
         } catch (_: Throwable) {
@@ -166,11 +200,23 @@ class Yolo11LiteRtDetector(context: Context) {
             lb.getPixels(pixels, 0, inputW, 0, 0, inputW, inputH)
 
             fillInputBuffer(pixels, inBuf)
-            outBuf.rewind()
-            interp.run(inBuf, outBuf)
-            outBuf.rewind()
-
-            decodeYoloOutput(outBuf, srcW, srcH, scale, padX, padY)
+            val t0 = System.nanoTime()
+            if (isDualOutput) {
+                val outBuf2 = outputBuffer2 ?: return emptyList()
+                outBuf.rewind()
+                outBuf2.rewind()
+                interp.runForMultipleInputsOutputs(arrayOf<Any>(inBuf), mapOf(0 to outBuf, 1 to outBuf2))
+                outBuf.rewind()
+                outBuf2.rewind()
+                AiTelemetryTracker.record("YOLO11m", (System.nanoTime() - t0) / 1_000_000f)
+                decodeDualYoloOutput(outBuf, outBuf2, srcW, srcH, scale, padX, padY)
+            } else {
+                outBuf.rewind()
+                interp.run(inBuf, outBuf)
+                outBuf.rewind()
+                AiTelemetryTracker.record("YOLO11n", (System.nanoTime() - t0) / 1_000_000f)
+                decodeYoloOutput(outBuf, srcW, srcH, scale, padX, padY)
+            }
         } catch (_: Throwable) {
             emptyList()
         }
@@ -368,5 +414,97 @@ class Yolo11LiteRtDetector(context: Context) {
         runCatching { letterboxBitmap?.recycle() }
         letterboxBitmap = null
         letterboxCanvas = null
+    }
+
+    private fun readTensorValue(buf: ByteBuffer, idx: Int, dt: DataType, sc: Float, zp: Int): Float = when (dt) {
+        DataType.FLOAT32 -> buf.getFloat(idx * 4)
+        DataType.INT8 -> (buf.get(idx).toInt() - zp) * sc
+        DataType.UINT8 -> ((buf.get(idx).toInt() and 0xFF) - zp) * sc
+        else -> 0f
+    }
+
+    private fun decodeDualYoloOutput(
+        boxBuf: ByteBuffer,
+        clsBuf: ByteBuffer,
+        srcW: Int,
+        srcH: Int,
+        scale: Float,
+        padX: Int,
+        padY: Int
+    ): List<KalmanByteTracker.Detection> {
+        val numBoxes = outputDim2.coerceAtLeast(1)
+        val numClasses = output2Dim1.coerceAtMost(80)
+        val raw = ArrayList<KalmanByteTracker.Detection>(32)
+
+        for (i in 0 until numBoxes) {
+            var bestScore = LOW_CONF_THRESHOLD
+            var bestCls = -1
+            for (c in 0 until numClasses) {
+                val sc = readTensorValue(clsBuf, c * numBoxes + i, output2DataType, output2Scale, output2ZeroPoint)
+                if (sc > bestScore) {
+                    bestScore = sc
+                    bestCls = c
+                }
+            }
+            if (bestCls < 0) continue
+
+            var cx = readTensorValue(boxBuf, 0 * numBoxes + i, outputDataType, outputScale, outputZeroPoint)
+            var cy = readTensorValue(boxBuf, 1 * numBoxes + i, outputDataType, outputScale, outputZeroPoint)
+            var bw = readTensorValue(boxBuf, 2 * numBoxes + i, outputDataType, outputScale, outputZeroPoint)
+            var bh = readTensorValue(boxBuf, 3 * numBoxes + i, outputDataType, outputScale, outputZeroPoint)
+
+            if (cx <= 2f && cy <= 2f && bw <= 2f && bh <= 2f) {
+                cx *= inputW
+                cy *= inputH
+                bw *= inputW
+                bh *= inputH
+            }
+
+            val leftPx = (cx - bw * 0.5f - padX) / scale
+            val topPx = (cy - bh * 0.5f - padY) / scale
+            val rightPx = (cx + bw * 0.5f - padX) / scale
+            val bottomPx = (cy + bh * 0.5f - padY) / scale
+
+            val left = (leftPx / srcW).coerceIn(0f, 0.99f)
+            val top = (topPx / srcH).coerceIn(0f, 0.99f)
+            val right = (rightPx / srcW).coerceIn(left + 0.02f, 1f)
+            val bottom = (bottomPx / srcH).coerceIn(top + 0.02f, 1f)
+            if (right - left > 0.94f && bottom - top > 0.94f) continue
+
+            raw.add(
+                KalmanByteTracker.Detection(
+                    left = left,
+                    top = top,
+                    right = right,
+                    bottom = bottom,
+                    score = bestScore.coerceIn(0f, 1f),
+                    classId = bestCls,
+                    trackingId = null,
+                    source = KalmanByteTracker.Source.YOLO
+                )
+            )
+            if (raw.size >= MAX_CANDIDATES) break
+        }
+
+        if (raw.isEmpty()) return emptyList()
+        raw.sortByDescending { it.score }
+        val kept = ArrayList<KalmanByteTracker.Detection>(min(raw.size, MAX_DETECTIONS))
+        for (cand in raw) {
+            var suppressed = false
+            for (k in kept) {
+                if (k.classId == cand.classId) {
+                    val iou = KalmanByteTracker.computeIoU(cand.left, cand.top, cand.right, cand.bottom, k.left, k.top, k.right, k.bottom)
+                    if (iou >= NMS_IOU_THRESHOLD) {
+                        suppressed = true
+                        break
+                    }
+                }
+            }
+            if (!suppressed) {
+                kept.add(cand)
+                if (kept.size >= MAX_DETECTIONS) break
+            }
+        }
+        return kept
     }
 }

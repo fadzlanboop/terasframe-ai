@@ -9,6 +9,12 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
  * by the system on certain devices (e.g. "Error setting amplitude to -1.0").
  */
 class SafeHapticFeedback(private val delegate: HapticFeedback) : HapticFeedback {
+    fun tick() = performHapticFeedback(HapticFeedbackType.TextHandleMove)
+
+    fun lockConfirm() = performHapticFeedback(HapticFeedbackType.LongPress)
+
+    fun levelSnap() = performHapticFeedback(HapticFeedbackType.TextHandleMove)
+
     override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) {
         try {
             delegate.performHapticFeedback(hapticFeedbackType)

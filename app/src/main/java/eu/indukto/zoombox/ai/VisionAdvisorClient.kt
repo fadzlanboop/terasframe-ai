@@ -234,11 +234,15 @@ object VisionAdvisorClient {
     ): List<LocalMlDetection> {
         if (bitmap.isRecycled || bitmap.width < 32 || bitmap.height < 32) return emptyList()
         val combined = mutableListOf<LocalMlDetection>()
-
-        // 1. Primary on-device semantic detector: YOLO11n INT8 (80 COCO classes, 640x640)
+        val lightingOpt = runCatching { LowLightBacklightOptimizer.analyze(bitmap) }.getOrNull()
+        val aiBitmap = if (lightingOpt != null && lightingOpt.needsAiShadowLift) {
+            LowLightBacklightOptimizer.createAiInferenceBitmap(bitmap, lightingOpt)
+        } else bitmap
+        try {
+        // 1. Primary on-device semantic detector: YOLO11m INT8 (80 COCO classes, 640x640, shadow-lifted in low-light/backlight)
         runCatching {
             val yolo = getOrCreateYoloPreDetector(context)
-            val yoloRaw = yolo?.detect(bitmap).orEmpty()
+            val yoloRaw = yolo?.detect(aiBitmap).orEmpty()
             val boringSurfaceIds = setOf(57, 59, 60) // couch, bed, dining table
             for (d in yoloRaw) {
                 val minScore = if (d.classId in boringSurfaceIds) 0.48f else 0.22f
@@ -272,7 +276,7 @@ object VisionAdvisorClient {
 
         // 2. Complement with ML Kit Object Detection for non-COCO items (architecture/decor/props)
         if (combined.size < 2) {
-            val mlRaw = detectLocalObjectsWithMlKit(bitmap)
+            val mlRaw = detectLocalObjectsWithMlKit(aiBitmap)
             for (m in mlRaw) {
                 val overlapsExisting = combined.any { computeBoxIoU(it.box, m.box) >= 0.45f }
                 if (!overlapsExisting) combined.add(m)
@@ -283,7 +287,7 @@ object VisionAdvisorClient {
         // Runs during the 1-5s AI analysis stage to cleanly segment foreground hero silhouettes
         // (indoor & outdoor) without relying on COCO-80 classes.
         if (runNeuralSaliency && context != null && combined.count { !isBoringBackgroundSurface(it.label, it.box) } < 3) {
-            val u2Hero = U2NetSaliencyDetector.detectSalientHeroBox(context, bitmap)
+            val u2Hero = U2NetSaliencyDetector.detectSalientHeroBox(context, aiBitmap)
             if (u2Hero != null) {
                 val (u2Box, u2Conf) = u2Hero
                 val overlaps = combined.any {
@@ -361,6 +365,7 @@ object VisionAdvisorClient {
             combined
         }
 
+        val recentHero = HybridAiFusionHub.getFreshOnlinePrior()?.heroLabel
         return filtered.sortedByDescending { det ->
             val isBoring = isBoringBackgroundSurface(det.label, det.box)
             val tapBonus = if (focusX != null && focusY != null) {
@@ -368,21 +373,38 @@ object VisionAdvisorClient {
                 val dist = abs(det.box.centerX - focusX) + abs(det.box.centerY - focusY)
                 (if (inside) 2.2f else 0f) - dist * 1.4f
             } else 0f
-            val cxDist = abs(det.box.centerX - 0.5f) + abs(det.box.centerY - 0.5f)
-            val area = det.box.width * det.box.height
             val learnedBias = AiLearningMemory.getOfflineSubjectMultiplier(context, det.label, det.box, currentYaw, currentPitch)
-            // Reward both standard heroes (5%..28%) AND crisp distant landmarks (1.0%..5.0% against sky)
-            val heroAreaScore = when {
-                area in 0.05f..0.28f -> 0.38f
-                area in 0.010f..0.05f && det.confidence >= 0.62f -> 0.34f
-                area in 0.28f..0.42f -> 0.22f
-                else -> 0.06f
-            }
-            val personBonus = if (det.isPerson) 0.24f else 0f
+            val sharpness = runCatching { HeroSubjectRanker.estimateBoxSharpness(aiBitmap, det.box) }.getOrDefault(0.5f)
+            val v6HeroScore = HeroSubjectRanker.scoreCandidate(
+                candidate = HeroSubjectRanker.HeroCandidate(
+                    label = det.label,
+                    box = det.box,
+                    confidence = det.confidence,
+                    isPerson = det.isPerson,
+                    focusSharpness = sharpness
+                ),
+                focusX = focusX,
+                focusY = focusY,
+                recentHeroLabel = recentHero
+            )
             val boringPenalty = if (isBoring && tapBonus <= 0f) -1.80f else 0f
-            // Minimal center bias (0.04f) so off-center & distant landmarks compete fairly with centered objects
-            ((tapBonus + personBonus + boringPenalty + det.confidence * 0.65f + heroAreaScore - cxDist * 0.04f) * learnedBias)
-        }.take(4)
+            ((tapBonus + boringPenalty + v6HeroScore) * learnedBias)
+        }.take(4).mapIndexed { idx, det ->
+            // v6.2.0 MediaPipe Face (478pt) + Pose (33pt) Eye-Lock & Anti-Amputation Guard
+            if (idx == 0 && det.isPerson) {
+                val prec = runCatching {
+                    FacePosePrecisionEngine.analyzePortraitPrecision(context, aiBitmap, det.box)
+                }.getOrNull()
+                if (prec != null) {
+                    det.copy(box = FacePosePrecisionEngine.refineCropForEyeLockAndJoints(det.box, prec))
+                } else det
+            } else det
+        }
+        } finally {
+            if (aiBitmap !== bitmap) {
+                runCatching { aiBitmap.recycle() }
+            }
+        }
     }
 
     /**
@@ -506,7 +528,23 @@ object VisionAdvisorClient {
      * Identifies Foreground (Layer 1: roof eave/genteng/branch frame), Midground (Layer 2: trees/streetlamp/subject),
      * and Background (Layer 3: sky/clouds) to guide both Online Vision AI and Offline framing.
      */
-    private fun analyzeDepthLayersCue(bitmap: Bitmap, isIndonesian: Boolean): Pair<Boolean, String> {
+    private fun analyzeDepthLayersCue(bitmap: Bitmap, isIndonesian: Boolean, context: Context? = null): Pair<Boolean, String> {
+        val thermalTier = if (context != null) ThermalAiGovernor.selectTier(context) else ThermalAiGovernor.Tier.NORMAL
+        val neuralDepth = if (context != null && thermalTier.allowHeavyBackgroundModels && DeviceCompatProfile.detectTier(context).enableHeavyDepth) {
+            runCatching { DepthAnythingV2Estimator.estimateLayerRatios(context, bitmap) }.getOrNull()
+        } else null
+        val mlsdLines = if (context != null && DeviceCompatProfile.detectTier(context).enableLineModel) {
+            runCatching { MlsdLineDetector.detectLines(context, bitmap) }.getOrDefault(emptyList())
+        } else emptyList()
+        val lineGeo = if (mlsdLines.isNotEmpty()) LineMathSolver.analyze(mlsdLines) else null
+        val neural3Layer = neuralDepth != null && neuralDepth[0] >= 0.14f && neuralDepth[1] >= 0.18f && neuralDepth[2] >= 0.14f
+        val lineCueSuffix = when {
+            lineGeo != null && lineGeo.hasDocumentQuadCandidate ->
+                " GEOMETRY: crisp 4-sided document/frame edges detected (tilt ${"%.1f".format(lineGeo.dominantHorizonTiltDeg)}°)."
+            lineGeo != null && lineGeo.leadingLineScore >= 0.35f ->
+                " GEOMETRY: strong leading lines detected (score ${"%.2f".format(lineGeo.leadingLineScore)}, horizon ${"%.1f".format(lineGeo.dominantHorizonTiltDeg)}°)."
+            else -> ""
+        }
         val w = 64
         val h = 80
         val small = runCatching { Bitmap.createScaledBitmap(bitmap, w, h, true) }.getOrNull() ?: return (false to "")
@@ -546,15 +584,17 @@ object VisionAdvisorClient {
         val hasFgLayer1 = hasSkyLayer3 && (leftFgRatio >= 0.24f || rightFgRatio >= 0.24f)
         val hasMidLayer2 = hasSkyLayer3 && (midSilDark.toFloat() / midTotal.coerceAtLeast(1)) >= 0.22f
 
-        if (!(hasFgLayer1 && hasMidLayer2 && hasSkyLayer3)) {
+        if (!(hasFgLayer1 && hasMidLayer2 && hasSkyLayer3) && !neural3Layer) {
             return if (hasSkyLayer3 && hasMidLayer2) {
-                (false to "DEPTH_2LAYER: Midground silhouettes (trees/poles/buildings) against bright sky — include distant off-center landmarks!")
+                (false to ("DEPTH_2LAYER: Midground silhouettes (trees/poles/buildings) against bright sky — include distant off-center landmarks!" + lineCueSuffix))
+            } else if (lineCueSuffix.isNotEmpty()) {
+                (false to lineCueSuffix.trim())
             } else {
                 (false to "")
             }
         }
         val fgSide = if (rightFgRatio >= leftFgRatio) "right" else "left"
-        val cue = "DEPTH_3LAYER: Layer1_Foreground(dark roof/eave/branch frame on $fgSide) + Layer2_Midground(trees/streetlamp silhouettes) + Layer3_Background(sky/clouds). Compose a layered shot balancing all 3 layers AND also return separate distant off-center landmarks (e.g. streetlamp/pole + sky)!"
+        val cue = "DEPTH_3LAYER: Layer1_Foreground(dark roof/eave/branch frame on $fgSide) + Layer2_Midground(trees/streetlamp silhouettes) + Layer3_Background(sky/clouds). Compose a layered shot balancing all 3 layers AND also return separate distant off-center landmarks (e.g. streetlamp/pole + sky)!" + lineCueSuffix
         return (true to cue)
     }
 
@@ -1690,8 +1730,9 @@ object VisionAdvisorClient {
             var mlDetections: List<LocalMlDetection> = emptyList()
             val perspectiveHint = runCatching { AiGeometryCoach.analyze(uprightBitmap, anchorPitch) }.getOrNull()
             val avoidRejectCue = AiLearningMemory.buildAvoidRejectedPromptCue(anchorYaw, anchorPitch)
-            val (_, depthLayerCue) = runCatching { analyzeDepthLayersCue(uprightBitmap, isIndonesian) }.getOrDefault(false to "")
-            val perspectiveCue = listOf(perspectiveHint?.promptCue.orEmpty(), depthLayerCue, avoidRejectCue)
+            val (_, depthLayerCue) = runCatching { analyzeDepthLayersCue(uprightBitmap, isIndonesian, context) }.getOrDefault(false to "")
+            val offlineBrief = runCatching { HybridAiFusionHub.buildOfflineBriefForOnline(context, uprightBitmap) }.getOrNull()
+            val perspectiveCue = listOf(perspectiveHint?.promptCue.orEmpty(), depthLayerCue, offlineBrief?.promptBlock.orEmpty(), avoidRejectCue)
                 .filter { it.isNotBlank() }
                 .joinToString(" ")
             if (context != null) cachedAppContext = context.applicationContext
@@ -1819,7 +1860,23 @@ object VisionAdvisorClient {
                 slowNetworkMode = false
             }
             if (onlineResult != null) {
-                val withGem = ensureHiddenGemAlternative(onlineResult, uprightBitmap, lighting, isIndonesian, allowAppend = (focusPointX == null))
+                val localBoxes = mlDetections.map { it.box }
+                val refinedSubjects = onlineResult.subjects.map { subj ->
+                    subj.copy(
+                        box = HybridAiFusionHub.refineBoxWithLocalBoxes(subj.box, localBoxes),
+                        angles = subj.angles.map { ang ->
+                            ang.copy(box = HybridAiFusionHub.refineBoxWithLocalBoxes(ang.box, localBoxes))
+                        }
+                    )
+                }
+                val fusedEv = if (onlineResult.suggestedEv == 0f && offlineBrief != null && offlineBrief.lightingEvOffset != 0f) {
+                    offlineBrief.lightingEvOffset
+                } else {
+                    onlineResult.suggestedEv
+                }
+                val fusedOnline = onlineResult.copy(subjects = refinedSubjects, suggestedEv = fusedEv)
+                HybridAiFusionHub.recordOnlineCalibration(fusedOnline)
+                val withGem = ensureHiddenGemAlternative(fusedOnline, uprightBitmap, lighting, isIndonesian, allowAppend = (focusPointX == null))
                 return@runCatching remapLookaheadToFullScreen(mapResultToScreenCoords(withGem, orientationSnapDeg), lookahead, lighting)
             }
 
@@ -1828,7 +1885,8 @@ object VisionAdvisorClient {
                 mlDetections = detectLocalSubjectsHybrid(uprightBitmap, context, isIndonesian, uprightFocus?.first, uprightFocus?.second)
             }
             val geometry = analyzeSceneGeometry(uprightBitmap)
-            val baseOfflineCat = detectOfflineSceneCategory(uprightBitmap, lighting)
+            val rawOfflineCat = detectOfflineSceneCategory(uprightBitmap, lighting)
+            val baseOfflineCat = HybridAiFusionHub.resolveHybridOfflineCategory(rawOfflineCat, offlineBrief?.topSceneLabel)
             val hasYoloPerson = mlDetections.any { it.isPerson }
             val offlineCategory = when {
                 hasYoloPerson && (baseOfflineCat == SceneCategory.LANDSCAPE || baseOfflineCat == SceneCategory.COMBINED) -> SceneCategory.COMBINED
@@ -2447,7 +2505,8 @@ object VisionAdvisorClient {
         hasNaturalFrameCue: Boolean,
         sourceMode: String,
         mlDetections: List<LocalMlDetection> = emptyList(),
-        geometry: SceneGeometryProfile = analyzeSceneGeometry(bitmap)
+        geometry: SceneGeometryProfile = analyzeSceneGeometry(bitmap),
+        context: Context? = null
     ): AiFramingResult {
         val bitmapAspectHW = bitmap.height.toFloat() / bitmap.width.coerceAtLeast(1).toFloat()
         val (focalX, focalY) = computeSalienceCenter(bitmap)
@@ -2554,7 +2613,7 @@ object VisionAdvisorClient {
             }
             val groupSpan = max(groupBox.width, groupBox.height)
             val isTrueWideGroup = !isNaturalFrameScene && groupSpan >= 0.48f
-            val (has3Layers, _) = runCatching { analyzeDepthLayersCue(bitmap, isIndonesian) }.getOrDefault(false to "")
+            val (has3Layers, _) = runCatching { analyzeDepthLayersCue(bitmap, isIndonesian, context) }.getOrDefault(false to "")
             val groupLabel = when {
                 isNaturalFrameScene && has3Layers -> if (isIndonesian) "Layer 3D" else "3-Layer Depth"
                 isNaturalFrameScene -> if (isIndonesian) "Bingkai Alami" else "Natural Frame"

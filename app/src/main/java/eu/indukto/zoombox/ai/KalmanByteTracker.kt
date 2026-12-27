@@ -398,11 +398,14 @@ class KalmanByteTracker {
         vy = 0f
         vw = 0f
         vh = 0f
-        if (missedFrames >= 8) {
+        if (missedFrames >= 14) {
             lockedMlKitId = null
         }
         return currentState()
     }
+
+    /** True while the tracker is still within occlusion recovery grace (~14 frames). */
+    fun isInOcclusionGrace(): Boolean = initialized && missedFrames in 1..14
 
     companion object {
         fun computeIoU(
@@ -421,6 +424,27 @@ class KalmanByteTracker {
             val areaB = ((bR - bL).coerceAtLeast(0f)) * ((bB - bT).coerceAtLeast(0f))
             val union = (areaA + areaB - interArea).coerceAtLeast(1e-5f)
             return (interArea / union).coerceIn(0f, 1f)
+        }
+
+        /**
+         * Cosine similarity between two normalized color signatures [0..1]
+         * used for lightweight occlusion Re-ID (v5.4).
+         */
+        fun compareColorSignatures(a: FloatArray, b: FloatArray): Float {
+            val n = min(a.size, b.size)
+            if (n == 0) return 0f
+            var dot = 0f
+            var normA = 0f
+            var normB = 0f
+            for (i in 0 until n) {
+                val va = a[i].coerceAtLeast(0f)
+                val vb = b[i].coerceAtLeast(0f)
+                dot += va * vb
+                normA += va * va
+                normB += vb * vb
+            }
+            val denom = kotlin.math.sqrt(normA * normB)
+            return if (denom <= 1e-6f) 0f else (dot / denom).coerceIn(0f, 1f)
         }
     }
 }

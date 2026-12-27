@@ -139,11 +139,21 @@ object AiNightHdrFusion {
         return AlignmentResult(fullDx, fullDy, bestSad, accepted)
     }
 
+    /** Maximum angular shake (rad/s) tolerated for handheld Night HDR frames (v5.4). */
+    const val MAX_GYRO_SHAKE_RAD_PER_SEC = 0.65f
+
     fun fuseFramesAndClean(
         frames: List<File>,
-        totalRamGb: Int
+        totalRamGb: Int,
+        frameShakeRadPerSec: FloatArray? = null
     ): File {
-        val valid = frames.filter { it.exists() && it.length() > 0L }
+        val valid = frames.filterIndexed { idx, file ->
+            val exists = file.exists() && file.length() > 0L
+            val gyroOk = idx == 0 || frameShakeRadPerSec == null ||
+                idx >= frameShakeRadPerSec.size ||
+                frameShakeRadPerSec[idx] <= MAX_GYRO_SHAKE_RAD_PER_SEC
+            exists && gyroOk
+        }
         if (valid.isEmpty()) return frames.first()
         if (valid.size == 1) return valid.first()
 
