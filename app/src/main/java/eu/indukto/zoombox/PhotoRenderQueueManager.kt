@@ -79,7 +79,8 @@ object PhotoRenderQueueManager {
         val dualCropTop: Float? = null,
         val dualCropRight: Float? = null,
         val dualCropBottom: Float? = null,
-        val enqueuedAtMs: Long = System.currentTimeMillis()
+        val enqueuedAtMs: Long = System.currentTimeMillis(),
+        val attempts: Int = 0
     )
 
     private val workerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -202,7 +203,15 @@ object PhotoRenderQueueManager {
             workerMutex.withLock {
                 while (true) {
                     val nextJob = synchronized(queueLock) {
-                        if (pendingJobs.isEmpty()) null else pendingJobs.first()
+                        if (pendingJobs.isEmpty()) {
+                            null
+                        } else {
+                            val head = pendingJobs.removeFirst()
+                            val bumped = head.copy(attempts = head.attempts + 1)
+                            pendingJobs.addFirst(bumped)
+                            persistQueueLocked(appCtx)
+                            bumped
+                        }
                     } ?: break
 
                     if (cancelledFiles.contains(nextJob.fileName)) {
@@ -219,6 +228,8 @@ object PhotoRenderQueueManager {
                     finishJobCleanup(appCtx, nextJob, upgraded = ok)
                 }
                 if (!hasPendingWork()) {
+                    runCatching { sharedGpuProcessor?.release() }
+                    sharedGpuProcessor = null
                     PhotoRenderService.stopIfIdle(appCtx)
                 }
             }
@@ -272,7 +283,12 @@ object PhotoRenderQueueManager {
         )
         val currentLut = loadLutForLook(context, registry, job.lookId)
 
-        if (job.aiHdrEnabled) {
+        val queueSizeAtStart = synchronized(queueLock) { pendingJobs.size }
+        // Poison-pill & stale-job recovery: if a job was interrupted/killed >=2 times or is >10m old,
+        // run Fast-Safe mode (HDR + LUT + Frame + EXIF without heavy TFLite/ONNX) so it NEVER stalls.
+        val fastSafeMode = job.attempts >= 2 || (System.currentTimeMillis() - job.enqueuedAtMs) > 10L * 60L * 1000L
+
+        if (job.aiHdrEnabled && !fastSafeMode) {
             publishProgress(job.fileName, 0.36f, "Menyempurnakan cahaya & warna...", "Enhancing light & color...")
             val nightResult = try {
                 eu.indukto.zoombox.color.NeuralLowLightEngine.enhanceNightCapture(context, finalBitmap)
@@ -320,13 +336,16 @@ object PhotoRenderQueueManager {
                 finalBitmap = hdrResult
             }
 
-            val srResult = try {
-                eu.indukto.zoombox.color.NeuralSuperResEngine.enhanceZoomedCapture(
-                    context = context,
-                    bitmap = finalBitmap,
-                    residualDigitalZoom = job.residualDigitalZoom
-                )
-            } catch (_: Throwable) { finalBitmap }
+            val allowNeuralSr = queueSizeAtStart <= 1 && (System.currentTimeMillis() - tStart) < 1_800L
+            val srResult = if (allowNeuralSr) {
+                try {
+                    eu.indukto.zoombox.color.NeuralSuperResEngine.enhanceZoomedCapture(
+                        context = context,
+                        bitmap = finalBitmap,
+                        residualDigitalZoom = job.residualDigitalZoom
+                    )
+                } catch (_: Throwable) { finalBitmap }
+            } else finalBitmap
             if (srResult !== finalBitmap) {
                 finalBitmap.recycle()
                 finalBitmap = srResult
@@ -532,8 +551,11 @@ object PhotoRenderQueueManager {
                     val stem = targetFile.nameWithoutExtension
                     val ext = targetFile.extension.ifBlank { "jpg" }
                     val cropFile = File(targetFile.parentFile, "${stem}_AI_CROP.$ext")
-                    FileOutputStream(cropFile).use { out -> refinedCrop.compress(Bitmap.CompressFormat.JPEG, 96, out) }
-                    refinedCrop.recycle()
+                    try {
+                        FileOutputStream(cropFile).use { out -> refinedCrop.compress(Bitmap.CompressFormat.JPEG, 96, out) }
+                    } finally {
+                        if (!refinedCrop.isRecycled) refinedCrop.recycle()
+                    }
                     runCatching {
                         val cropExif = ExifInterface(cropFile.absolutePath)
                         cropExif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
@@ -601,6 +623,7 @@ object PhotoRenderQueueManager {
                     put("showGalleryFrame", j.showGalleryFrame)
                     put("polaroidFrameStyleName", j.polaroidFrameStyleName)
                     put("enqueuedAtMs", j.enqueuedAtMs)
+                    put("attempts", j.attempts)
                     val exifObj = JSONObject()
                     for ((k, v) in j.preservedExifTags) exifObj.put(k, v)
                     put("exif", exifObj)
@@ -657,7 +680,8 @@ object PhotoRenderQueueManager {
                         dualCropTop = if (o.has("dcT")) o.optDouble("dcT").toFloat() else null,
                         dualCropRight = if (o.has("dcR")) o.optDouble("dcR").toFloat() else null,
                         dualCropBottom = if (o.has("dcB")) o.optDouble("dcB").toFloat() else null,
-                        enqueuedAtMs = o.optLong("enqueuedAtMs", System.currentTimeMillis())
+                        enqueuedAtMs = o.optLong("enqueuedAtMs", System.currentTimeMillis()),
+                        attempts = o.optInt("attempts", 0)
                     )
                 )
             }

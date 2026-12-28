@@ -17,15 +17,16 @@ import kotlin.math.abs
 import kotlin.math.min
 
 /**
- * v8.6.6 On-Device Flagship Photo Enhancement Suite (Zero Real-ESRGAN, Zero Plastic GAN Look):
+ * v8.7.8 On-Device Flagship Photo Enhancement Suite (Seamless, Seam-Free & Artifact-Guarded):
  *
  * 1. `assets/realplksr_x4.onnx` (28.3 MB, darktable-org RealPLKSR 4x MSSIM-pretrain, ONNX Runtime)
  *    -> Pure-CNN Partial Large Kernel super-resolution for digital zoom >= 1.35x & tight AI crops.
- *    -> Static 256x256 -> 1024x1024 RGB [0,1] NCHW; conservative photographic detail with zero hallucination.
+ *    -> Uses overlapping feathered tiles + bilinear detail transfer + per-tile artifact guard (zero 50% seam, zero blocks).
  * 2. `assets/nafnet_sidd_width32_fp16.tflite` (59.6 MB, NAFNet-SIDD-width32, LiteRT FP16)
- *    -> Natural photographic denoising for low-light/night & zoomed captures without painterly skin/foliage.
+ *    -> Strictly gated to genuine low-light/night scenes (avgLuma < 72f; never runs on clean ISO 50 daylight/sunset shots).
+ *    -> Single-pass seamless full-frame + bilinear residual + strict noise-reduction invariant guard.
  * 3. `assets/nafnet_gopro_width32_fp16.tflite` (36.5 MB, NAFNet-GoPro-width32, LiteRT FP16)
- *    -> Automatic handheld motion-deblur rescue when fast Laplacian sharpness indicates subtle softness.
+ *    -> Automatic handheld motion-deblur rescue only on textured soft scenes (ignores smooth sky/walls).
  */
 object NeuralSuperResEngine {
     private const val NAFNET_DENOISE_ASSET = "nafnet_sidd_width32_fp16.tflite"
@@ -168,8 +169,9 @@ object NeuralSuperResEngine {
     }
 
     /**
-     * Fast sampled Laplacian sharpness estimate on a 64x64 center probe (~0.2 ms).
-     * Low score (< 135f) indicates subtle handheld motion softness that benefits from NAFNet-GoPro deblur.
+     * Fast sampled Laplacian sharpness estimate on a 48x48 center probe (~0.2 ms).
+     * Returns 255f (skip deblur) on smooth/low-contrast centers (e.g., open sky or flat walls)
+     * so NAFNet-GoPro never triggers falsely on clean sunset/sky frames.
      */
     private fun estimateCenterSharpness(bitmap: Bitmap): Float {
         val w = bitmap.width
@@ -180,10 +182,17 @@ object NeuralSuperResEngine {
         val y0 = (h - probe) / 2
         val px = IntArray(probe * probe)
         bitmap.getPixels(px, 0, probe, x0, y0, probe, probe)
+        var minL = 255f
+        var maxL = 0f
         val luma = FloatArray(probe * probe) { i ->
             val c = px[i]
-            0.2126f * ((c ushr 16) and 0xFF) + 0.7152f * ((c ushr 8) and 0xFF) + 0.0722f * (c and 0xFF)
+            val l = 0.2126f * ((c ushr 16) and 0xFF) + 0.7152f * ((c ushr 8) and 0xFF) + 0.0722f * (c and 0xFF)
+            if (l < minL) minL = l
+            if (l > maxL) maxL = l
+            l
         }
+        // Smooth sky/wall patch: low contrast does NOT mean motion blur
+        if (maxL - minL < 42f) return 255f
         var sumAbsLap = 0f
         var count = 0
         for (y in 1 until probe - 1) {
@@ -197,6 +206,100 @@ object NeuralSuperResEngine {
             }
         }
         return if (count > 0) (sumAbsLap / count) * 12f else 255f
+    }
+
+    /**
+     * Strict mathematical artifact guard against FP16 overflow, checkerboard ringing, or mosaic corruption.
+     * - Rejects any tile with excessive global color/luma drift (meanAbsDiff > 22).
+     * - For denoisers (expectNoiseReduction = true), enforces that high-frequency Laplacian energy
+     *   must NOT increase significantly above input (a denoiser that injects mosaic energy is rejected).
+     */
+    private fun isTileOutputSafe(
+        tileIn: Bitmap,
+        tileOut: Bitmap,
+        expectNoiseReduction: Boolean
+    ): Boolean {
+        val w = tileOut.width
+        val h = tileOut.height
+        if (w < 16 || h < 16) return false
+        val ref = if (tileIn.width == w && tileIn.height == h) {
+            tileIn
+        } else {
+            Bitmap.createScaledBitmap(tileIn, w, h, true)
+        }
+        return try {
+            val step = (min(w, h) / 48).coerceAtLeast(1)
+            val cols = (w - 2) / step
+            val rows = (h - 2) / step
+            if (cols <= 2 || rows <= 2) return true
+
+            val inPx = IntArray(w * h)
+            val outPx = IntArray(w * h)
+            ref.getPixels(inPx, 0, w, 0, 0, w, h)
+            tileOut.getPixels(outPx, 0, w, 0, 0, w, h)
+
+            var sumDiff = 0.0
+            var sumInLap = 0.0
+            var sumOutLap = 0.0
+            var samples = 0
+
+            var y = 1
+            while (y < h - 1) {
+                val row = y * w
+                var x = 1
+                while (x < w - 1) {
+                    val idx = row + x
+                    val ic = inPx[idx]
+                    val oc = outPx[idx]
+                    val ir = (ic ushr 16) and 0xFF
+                    val ig = (ic ushr 8) and 0xFF
+                    val ib = ic and 0xFF
+                    val or = (oc ushr 16) and 0xFF
+                    val og = (oc ushr 8) and 0xFF
+                    val ob = oc and 0xFF
+
+                    sumDiff += (abs(or - ir) + abs(og - ig) + abs(ob - ib)) / 3.0
+
+                    fun lumaAt(arr: IntArray, p: Int): Double {
+                        val c = arr[p]
+                        return 0.2126 * ((c ushr 16) and 0xFF) +
+                            0.7152 * ((c ushr 8) and 0xFF) +
+                            0.0722 * (c and 0xFF)
+                    }
+                    val inLap = abs(
+                        4.0 * lumaAt(inPx, idx) -
+                            lumaAt(inPx, idx - 1) - lumaAt(inPx, idx + 1) -
+                            lumaAt(inPx, idx - w) - lumaAt(inPx, idx + w)
+                    )
+                    val outLap = abs(
+                        4.0 * lumaAt(outPx, idx) -
+                            lumaAt(outPx, idx - 1) - lumaAt(outPx, idx + 1) -
+                            lumaAt(outPx, idx - w) - lumaAt(outPx, idx + w)
+                    )
+                    sumInLap += inLap
+                    sumOutLap += outLap
+                    samples++
+                    x += step
+                }
+                y += step
+            }
+            if (samples <= 0) return false
+            val meanDiff = sumDiff / samples
+            val meanInLap = sumInLap / samples
+            val meanOutLap = sumOutLap / samples
+
+            if (meanDiff > 22.0) return false
+            if (expectNoiseReduction) {
+                if (meanOutLap > meanInLap * 1.15 + 2.5) return false
+            } else {
+                if (meanOutLap > meanInLap * 2.35 + 12.0) return false
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        } finally {
+            if (ref !== tileIn && !ref.isRecycled) ref.recycle()
+        }
     }
 
     private fun runLiteRtTile(runner: LiteRtRunner, tileIn: Bitmap): Bitmap? {
@@ -228,21 +331,34 @@ object NeuralSuperResEngine {
 
         val outFloats = FloatArray(outW * outH * 3)
         outBuf.asFloatBuffer().get(outFloats)
+        // Guard against FP16 NaN / Inf overflow
+        for (i in outFloats.indices step 17) {
+            if (!outFloats[i].isFinite()) return null
+        }
+
         val outPx = IntArray(outW * outH)
         if (runner.isNchw) {
             val plane = outW * outH
             for (i in 0 until plane) {
-                val r = (outFloats[i] * 255f).toInt().coerceIn(0, 255)
-                val g = (outFloats[plane + i] * 255f).toInt().coerceIn(0, 255)
-                val b = (outFloats[plane * 2 + i] * 255f).toInt().coerceIn(0, 255)
+                val rf = outFloats[i]
+                val gf = outFloats[plane + i]
+                val bf = outFloats[plane * 2 + i]
+                if (!rf.isFinite() || !gf.isFinite() || !bf.isFinite()) return null
+                val r = (rf.coerceIn(0f, 1f) * 255f).toInt()
+                val g = (gf.coerceIn(0f, 1f) * 255f).toInt()
+                val b = (bf.coerceIn(0f, 1f) * 255f).toInt()
                 outPx[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
             }
         } else {
             var fi = 0
             for (i in outPx.indices) {
-                val r = (outFloats[fi++] * 255f).toInt().coerceIn(0, 255)
-                val g = (outFloats[fi++] * 255f).toInt().coerceIn(0, 255)
-                val b = (outFloats[fi++] * 255f).toInt().coerceIn(0, 255)
+                val rf = outFloats[fi++]
+                val gf = outFloats[fi++]
+                val bf = outFloats[fi++]
+                if (!rf.isFinite() || !gf.isFinite() || !bf.isFinite()) return null
+                val r = (rf.coerceIn(0f, 1f) * 255f).toInt()
+                val g = (gf.coerceIn(0f, 1f) * 255f).toInt()
+                val b = (bf.coerceIn(0f, 1f) * 255f).toInt()
                 outPx[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
             }
         }
@@ -279,9 +395,13 @@ object NeuralSuperResEngine {
                 fb.get(outFloats)
                 val outPx = IntArray(planeOut)
                 for (i in 0 until planeOut) {
-                    val r = (outFloats[i].coerceIn(0f, 1f) * 255f).toInt()
-                    val g = (outFloats[planeOut + i].coerceIn(0f, 1f) * 255f).toInt()
-                    val b = (outFloats[planeOut * 2 + i].coerceIn(0f, 1f) * 255f).toInt()
+                    val rf = outFloats[i]
+                    val gf = outFloats[planeOut + i]
+                    val bf = outFloats[planeOut * 2 + i]
+                    if (!rf.isFinite() || !gf.isFinite() || !bf.isFinite()) return@use null
+                    val r = (rf.coerceIn(0f, 1f) * 255f).toInt()
+                    val g = (gf.coerceIn(0f, 1f) * 255f).toInt()
+                    val b = (bf.coerceIn(0f, 1f) * 255f).toInt()
                     outPx[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
                 }
                 val outBmp = Bitmap.createBitmap(outSize, outSize, Bitmap.Config.ARGB_8888)
@@ -291,7 +411,126 @@ object NeuralSuperResEngine {
         }
     }
 
-    private fun applyDetailTransfer(
+    /**
+     * Bilinear sample of signed RGB delta `(srMap - baseMap)` at normalized coordinates `(fx, fy)` in `[0, mw-1] x [0, mh-1]`.
+     * Eliminates nearest-neighbor blockiness completely.
+     */
+    private fun applyBilinearDeltaTransfer(
+        bitmap: Bitmap,
+        srMap: Bitmap,
+        baseMap: Bitmap,
+        strength: Float,
+        clampDelta: Int
+    ): Bitmap {
+        val mw = srMap.width
+        val mh = srMap.height
+        val srPx = IntArray(mw * mh)
+        val bsPx = IntArray(mw * mh)
+        srMap.getPixels(srPx, 0, mw, 0, 0, mw, mh)
+        baseMap.getPixels(bsPx, 0, mw, 0, 0, mw, mh)
+
+        // Precompute clamped per-pixel RGB deltas at map resolution
+        val dR = FloatArray(mw * mh)
+        val dG = FloatArray(mw * mh)
+        val dB = FloatArray(mw * mh)
+        for (i in srPx.indices) {
+            val s = srPx[i]
+            val b = bsPx[i]
+            dR[i] = (((s ushr 16) and 0xFF) - ((b ushr 16) and 0xFF)).coerceIn(-clampDelta, clampDelta).toFloat()
+            dG[i] = (((s ushr 8) and 0xFF) - ((b ushr 8) and 0xFF)).coerceIn(-clampDelta, clampDelta).toFloat()
+            dB[i] = ((s and 0xFF) - (b and 0xFF)).coerceIn(-clampDelta, clampDelta).toFloat()
+        }
+
+        val w = bitmap.width
+        val h = bitmap.height
+        val out = if (bitmap.isMutable) bitmap else bitmap.copy(Bitmap.Config.ARGB_8888, true)
+        val rowOut = IntArray(w)
+        val scaleX = if (w > 1) (mw - 1).toFloat() / (w - 1).toFloat() else 0f
+        val scaleY = if (h > 1) (mh - 1).toFloat() / (h - 1).toFloat() else 0f
+
+        for (y in 0 until h) {
+            val fy = y * scaleY
+            val y0 = fy.toInt().coerceIn(0, mh - 1)
+            val y1 = (y0 + 1).coerceAtMost(mh - 1)
+            val wy = fy - y0
+            val wy0 = 1f - wy
+            val row0 = y0 * mw
+            val row1 = y1 * mw
+
+            out.getPixels(rowOut, 0, w, 0, y, w, 1)
+            for (x in 0 until w) {
+                val fx = x * scaleX
+                val x0 = fx.toInt().coerceIn(0, mw - 1)
+                val x1 = (x0 + 1).coerceAtMost(mw - 1)
+                val wx = fx - x0
+                val wx0 = 1f - wx
+
+                val w00 = wx0 * wy0
+                val w10 = wx * wy0
+                val w01 = wx0 * wy
+                val w11 = wx * wy
+
+                val i00 = row0 + x0
+                val i10 = row0 + x1
+                val i01 = row1 + x0
+                val i11 = row1 + x1
+
+                val dr = (dR[i00] * w00 + dR[i10] * w10 + dR[i01] * w01 + dR[i11] * w11) * strength
+                val dg = (dG[i00] * w00 + dG[i10] * w10 + dG[i01] * w01 + dG[i11] * w11) * strength
+                val db = (dB[i00] * w00 + dB[i10] * w10 + dB[i01] * w01 + dB[i11] * w11) * strength
+
+                val orig = rowOut[x]
+                val nr = (((orig ushr 16) and 0xFF) + dr.toInt()).coerceIn(0, 255)
+                val ng = (((orig ushr 8) and 0xFF) + dg.toInt()).coerceIn(0, 255)
+                val nb = ((orig and 0xFF) + db.toInt()).coerceIn(0, 255)
+                rowOut[x] = (orig and 0xFF000000.toInt()) or (nr shl 16) or (ng shl 8) or nb
+            }
+            out.setPixels(rowOut, 0, w, 0, y, w, 1)
+        }
+        return out
+    }
+
+    /**
+     * Seamless single-pass full-frame residual transfer (zero tile seams, bilinear upsampling, artifact-guarded).
+     */
+    private fun applySeamlessSinglePass(
+        bitmap: Bitmap,
+        inW: Int,
+        inH: Int,
+        strength: Float,
+        clampDelta: Int,
+        expectNoiseReduction: Boolean,
+        tileFn: (Bitmap) -> Bitmap?
+    ): Bitmap {
+        var scaledIn: Bitmap? = null
+        var tileOut: Bitmap? = null
+        var baseMap: Bitmap? = null
+        return try {
+            scaledIn = Bitmap.createScaledBitmap(bitmap, inW, inH, true)
+            tileOut = tileFn(scaledIn) ?: return bitmap
+            if (!isTileOutputSafe(scaledIn, tileOut, expectNoiseReduction)) {
+                return bitmap
+            }
+            baseMap = if (tileOut.width == inW && tileOut.height == inH) {
+                scaledIn
+            } else {
+                Bitmap.createScaledBitmap(bitmap, tileOut.width, tileOut.height, true)
+            }
+            applyBilinearDeltaTransfer(bitmap, tileOut, baseMap, strength, clampDelta)
+        } catch (_: Throwable) {
+            bitmap
+        } finally {
+            if (baseMap != null && baseMap !== scaledIn && baseMap !== bitmap && !baseMap.isRecycled) baseMap.recycle()
+            if (tileOut != null && !tileOut.isRecycled) tileOut.recycle()
+            if (scaledIn != null && scaledIn !== bitmap && !scaledIn.isRecycled) scaledIn.recycle()
+        }
+    }
+
+    /**
+     * Feathered overlapping 2x2 super-resolution for RealPLKSR 4x (zero 50% horizontal/vertical seam,
+     * bilinear detail transfer, and strict per-tile artifact guard).
+     */
+    private fun applyFeatheredTiledSuperRes(
         bitmap: Bitmap,
         inW: Int,
         inH: Int,
@@ -301,22 +540,39 @@ object NeuralSuperResEngine {
         clampDelta: Int,
         tileFn: (Bitmap) -> Bitmap?
     ): Bitmap {
-        val grid = 2
-        val detailMapW = outW * grid
-        val detailMapH = outH * grid
-        var srFull: Bitmap? = null
+        val w = bitmap.width
+        val h = bitmap.height
+        val overlapFrac = 0.10f
+        val halfW = w / 2
+        val halfH = h / 2
+        val ovX = (w * overlapFrac).toInt().coerceIn(8, halfW / 2)
+        val ovY = (h * overlapFrac).toInt().coerceIn(8, halfH / 2)
+
+        val mapW = outW * 2 - (outW * 2 * overlapFrac / (1f + overlapFrac)).toInt().coerceAtLeast(16)
+        val mapH = outH * 2 - (outH * 2 * overlapFrac / (1f + overlapFrac)).toInt().coerceAtLeast(16)
+
+        val accR = FloatArray(mapW * mapH)
+        val accG = FloatArray(mapW * mapH)
+        val accB = FloatArray(mapW * mapH)
+        val accW = FloatArray(mapW * mapH)
+
+        var srComposite: Bitmap? = null
         var baseMap: Bitmap? = null
         return try {
-            srFull = Bitmap.createBitmap(detailMapW, detailMapH, Bitmap.Config.ARGB_8888)
-            val halfW = (bitmap.width / grid).coerceAtLeast(1)
-            val halfH = (bitmap.height / grid).coerceAtLeast(1)
+            val tTilesStart = System.currentTimeMillis()
+            for (gy in 0..1) {
+                for (gx in 0..1) {
+                    if (System.currentTimeMillis() - tTilesStart > 3_500L) {
+                        plksrDisabled = true
+                        return bitmap
+                    }
+                    val sx = if (gx == 0) 0 else (halfW - ovX).coerceAtLeast(0)
+                    val sy = if (gy == 0) 0 else (halfH - ovY).coerceAtLeast(0)
+                    val ex = if (gx == 0) (halfW + ovX).coerceAtMost(w) else w
+                    val ey = if (gy == 0) (halfH + ovY).coerceAtMost(h) else h
+                    val sw = (ex - sx).coerceAtLeast(1)
+                    val sh = (ey - sy).coerceAtLeast(1)
 
-            for (gy in 0 until grid) {
-                for (gx in 0 until grid) {
-                    val sx = gx * halfW
-                    val sy = gy * halfH
-                    val sw = if (gx == grid - 1) bitmap.width - sx else halfW
-                    val sh = if (gy == grid - 1) bitmap.height - sy else halfH
                     var patch: Bitmap? = null
                     var tileIn: Bitmap? = null
                     var tileOut: Bitmap? = null
@@ -324,10 +580,46 @@ object NeuralSuperResEngine {
                         patch = Bitmap.createBitmap(bitmap, sx, sy, sw, sh)
                         tileIn = Bitmap.createScaledBitmap(patch, inW, inH, true)
                         tileOut = tileFn(tileIn)
-                        if (tileOut != null) {
-                            val tilePx = IntArray(outW * outH)
-                            tileOut.getPixels(tilePx, 0, outW, 0, 0, outW, outH)
-                            srFull.setPixels(tilePx, 0, outW, gx * outW, gy * outH, outW, outH)
+                        // If ANY tile fails or triggers artifact guard, abort cleanly and keep original intact
+                        if (tileOut == null || !isTileOutputSafe(tileIn, tileOut, expectNoiseReduction = false)) {
+                            return bitmap
+                        }
+                        val tilePx = IntArray(outW * outH)
+                        tileOut.getPixels(tilePx, 0, outW, 0, 0, outW, outH)
+
+                        val dstX0 = ((sx.toLong() * mapW) / w).toInt().coerceIn(0, mapW - 1)
+                        val dstY0 = ((sy.toLong() * mapH) / h).toInt().coerceIn(0, mapH - 1)
+                        val dstX1 = ((ex.toLong() * mapW) / w).toInt().coerceIn(dstX0 + 1, mapW)
+                        val dstY1 = ((ey.toLong() * mapH) / h).toInt().coerceIn(dstY0 + 1, mapH)
+                        val dw = (dstX1 - dstX0).coerceAtLeast(1)
+                        val dh = (dstY1 - dstY0).coerceAtLeast(1)
+                        val featherX = (dw * 0.22f).coerceAtLeast(4f)
+                        val featherY = (dh * 0.22f).coerceAtLeast(4f)
+
+                        for (dy in 0 until dh) {
+                            val ty = ((dy * (outH - 1)) / dh.coerceAtLeast(1)).coerceIn(0, outH - 1)
+                            val wy = when {
+                                gy == 0 && dy > dh - featherY -> ((dh - dy) / featherY).coerceIn(0.01f, 1f)
+                                gy == 1 && dy < featherY -> ((dy + 1) / featherY).coerceIn(0.01f, 1f)
+                                else -> 1f
+                            }
+                            val dstRow = (dstY0 + dy) * mapW
+                            val srcRow = ty * outW
+                            for (dx in 0 until dw) {
+                                val tx = ((dx * (outW - 1)) / dw.coerceAtLeast(1)).coerceIn(0, outW - 1)
+                                val wx = when {
+                                    gx == 0 && dx > dw - featherX -> ((dw - dx) / featherX).coerceIn(0.01f, 1f)
+                                    gx == 1 && dx < featherX -> ((dx + 1) / featherX).coerceIn(0.01f, 1f)
+                                    else -> 1f
+                                }
+                                val wt = wx * wy
+                                val c = tilePx[srcRow + tx]
+                                val idx = dstRow + dstX0 + dx
+                                accR[idx] += ((c ushr 16) and 0xFF) * wt
+                                accG[idx] += ((c ushr 8) and 0xFF) * wt
+                                accB[idx] += (c and 0xFF) * wt
+                                accW[idx] += wt
+                            }
                         }
                     } finally {
                         if (tileOut != null && !tileOut.isRecycled) tileOut.recycle()
@@ -337,39 +629,22 @@ object NeuralSuperResEngine {
                 }
             }
 
-            baseMap = Bitmap.createScaledBitmap(bitmap, detailMapW, detailMapH, true)
-            val w = bitmap.width
-            val h = bitmap.height
-            val out = if (bitmap.isMutable) bitmap else bitmap.copy(Bitmap.Config.ARGB_8888, true)
-            val rowOut = IntArray(w)
-            val srRow = IntArray(detailMapW)
-            val baseRow = IntArray(detailMapW)
-
-            for (y in 0 until h) {
-                val dy = ((y * detailMapH) / h).coerceIn(0, detailMapH - 1)
-                out.getPixels(rowOut, 0, w, 0, y, w, 1)
-                srFull.getPixels(srRow, 0, detailMapW, 0, dy, detailMapW, 1)
-                baseMap.getPixels(baseRow, 0, detailMapW, 0, dy, detailMapW, 1)
-                for (x in 0 until w) {
-                    val dx = ((x * detailMapW) / w).coerceIn(0, detailMapW - 1)
-                    val srPx = srRow[dx]
-                    val bsPx = baseRow[dx]
-                    val orig = rowOut[x]
-                    val dr = (((srPx ushr 16) and 0xFF) - ((bsPx ushr 16) and 0xFF)).coerceIn(-clampDelta, clampDelta)
-                    val dg = (((srPx ushr 8) and 0xFF) - ((bsPx ushr 8) and 0xFF)).coerceIn(-clampDelta, clampDelta)
-                    val db = ((srPx and 0xFF) - (bsPx and 0xFF)).coerceIn(-clampDelta, clampDelta)
-                    val nr = (((orig ushr 16) and 0xFF) + (dr * strength).toInt()).coerceIn(0, 255)
-                    val ng = (((orig ushr 8) and 0xFF) + (dg * strength).toInt()).coerceIn(0, 255)
-                    val nb = ((orig and 0xFF) + (db * strength).toInt()).coerceIn(0, 255)
-                    rowOut[x] = (orig and 0xFF000000.toInt()) or (nr shl 16) or (ng shl 8) or nb
-                }
-                out.setPixels(rowOut, 0, w, 0, y, w, 1)
+            val compPx = IntArray(mapW * mapH)
+            for (i in compPx.indices) {
+                val wt = accW[i].coerceAtLeast(1e-4f)
+                val r = (accR[i] / wt).toInt().coerceIn(0, 255)
+                val g = (accG[i] / wt).toInt().coerceIn(0, 255)
+                val b = (accB[i] / wt).toInt().coerceIn(0, 255)
+                compPx[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
             }
-            out
+            srComposite = Bitmap.createBitmap(mapW, mapH, Bitmap.Config.ARGB_8888)
+            srComposite.setPixels(compPx, 0, mapW, 0, 0, mapW, mapH)
+            baseMap = Bitmap.createScaledBitmap(bitmap, mapW, mapH, true)
+            applyBilinearDeltaTransfer(bitmap, srComposite, baseMap, strength, clampDelta)
         } catch (_: Throwable) {
             bitmap
         } finally {
-            if (srFull != null && !srFull.isRecycled) srFull.recycle()
+            if (srComposite != null && !srComposite.isRecycled) srComposite.recycle()
             if (baseMap != null && baseMap !== bitmap && !baseMap.isRecycled) baseMap.recycle()
         }
     }
@@ -385,63 +660,68 @@ object NeuralSuperResEngine {
 
         val zoomTrigger = shouldEnhance(bitmap.width, bitmap.height, residualDigitalZoom)
         val avgLuma = estimateAverageLuma(bitmap)
-        val lowLightTrigger = avgLuma < 86f
-        val softnessTrigger = (zoomTrigger || lowLightTrigger) && estimateCenterSharpness(bitmap) < 135f
+        // Strictly gate NAFNet-SIDD denoise to genuine low-light/night scenes (never clean daylight/sunset ISO 50)
+        val lowLightTrigger = avgLuma < 72f
+        val softnessTrigger = (zoomTrigger || lowLightTrigger) && estimateCenterSharpness(bitmap) < 115f
         if (!zoomTrigger && !lowLightTrigger) return bitmap
 
         var current = bitmap
 
-        // Stage 1: NAFNet-SIDD-width32 natural photographic denoise (low-light or zoomed shots)
-        if (lowLightTrigger || zoomTrigger) {
+        val tBudgetStart = System.currentTimeMillis()
+
+        // Stage 1: NAFNet-SIDD-width32 natural photographic denoise (strictly genuine low-light only, seamless single-pass)
+        if (lowLightTrigger) {
             val denoise = ensureDenoise(context)
             if (denoise != null) {
-                val denoiseStrength = when {
-                    lowLightTrigger && !zoomTrigger -> 0.44f
-                    residualDigitalZoom >= 2.2f -> 0.56f
-                    else -> 0.48f
-                }
-                current = applyDetailTransfer(
+                val t0 = System.currentTimeMillis()
+                current = applySeamlessSinglePass(
                     bitmap = current,
                     inW = denoise.inW,
                     inH = denoise.inH,
-                    outW = denoise.outW,
-                    outH = denoise.outH,
-                    strength = denoiseStrength,
-                    clampDelta = 24
+                    strength = 0.34f,
+                    clampDelta = 14,
+                    expectNoiseReduction = true
                 ) { tile -> runLiteRtTile(denoise, tile) }
+                // Circuit breaker: if a single CPU pass exceeds 4s on this device, disable for session so queue never stalls
+                if (System.currentTimeMillis() - t0 > 4_000L) {
+                    denoiseDisabled = true
+                }
             }
         }
 
-        // Stage 2: RealPLKSR 4x ONNX photographic super-resolution (digital zoom >= 1.35x or tight AI crop)
-        if (zoomTrigger) {
+        // Stage 2: RealPLKSR 4x ONNX photographic super-resolution (overlapping feathered tiles + artifact guard + 3.5s budget)
+        if (zoomTrigger && (System.currentTimeMillis() - tBudgetStart) < 2_500L) {
             val plksr = ensureRealPlksr(context)
             if (plksr != null) {
-                val srStrength = if (residualDigitalZoom >= 2.2f) 0.72f else 0.58f
-                current = applyDetailTransfer(
+                val srStrength = if (residualDigitalZoom >= 2.2f) 0.62f else 0.48f
+                current = applyFeatheredTiledSuperRes(
                     bitmap = current,
                     inW = 256,
                     inH = 256,
                     outW = 1024,
                     outH = 1024,
                     strength = srStrength,
-                    clampDelta = 28
+                    clampDelta = 22
                 ) { tile -> runRealPlksrTile(plksr, tile) }
             }
         }
 
-        // Stage 3: NAFNet-GoPro-width32 motion-deblur rescue (only when subtle handheld softness is detected)
-        if (softnessTrigger) {
+        // Stage 3: NAFNet-GoPro-width32 motion-deblur rescue (textured soft scenes only, seamless single-pass)
+        if (softnessTrigger && (System.currentTimeMillis() - tBudgetStart) < 2_500L) {
             val deblur = ensureDeblur(context)
             if (deblur != null) {
-                current = applyDetailTransfer(
+                val t0 = System.currentTimeMillis()
+                current = applySeamlessSinglePass(
                     bitmap = current,
                     inW = deblur.inW,
                     inH = deblur.inH,
-                    outW = deblur.outW,
-                    outH = deblur.outH,
-                    strength = 0.45f,
-                    clampDelta = 24
+                    strength = 0.36f,
+                    clampDelta = 16,
+                    expectNoiseReduction = false
                 ) { tile -> runLiteRtTile(deblur, tile) }
+                if (System.currentTimeMillis() - t0 > 4_000L) {
+                    deblurDisabled = true
+                }
             }
         }
 

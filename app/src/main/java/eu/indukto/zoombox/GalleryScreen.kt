@@ -179,7 +179,7 @@ private val galleryAspectCache = java.util.concurrent.ConcurrentHashMap<String, 
 
 /** Decodes just the bounds (+ EXIF orientation swap) for aspect-fit sizing, cached by path+mtime. */
 private fun decodeGalleryAspect(photo: File): Float? {
-    val cacheKey = "${photo.absolutePath}:${photo.lastModified()}"
+    val cacheKey = "${photo.absolutePath}:${photo.lastModified()}:${photo.length()}"
     galleryAspectCache[cacheKey]?.let { return it }
     return try {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }

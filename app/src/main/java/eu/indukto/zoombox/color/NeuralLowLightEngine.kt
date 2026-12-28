@@ -192,17 +192,31 @@ object NeuralLowLightEngine {
                 }
             }
 
+            for (v in gainMap) {
+                if (!v.isFinite()) return bitmap
+            }
             val w = bitmap.width
             val h = bitmap.height
             val out = if (bitmap.isMutable) bitmap else bitmap.copy(Bitmap.Config.ARGB_8888, true)
             val rowPx = IntArray(w)
+            val scaleX = if (w > 1) (outW - 1).toFloat() / (w - 1).toFloat() else 0f
+            val scaleY = if (h > 1) (outH - 1).toFloat() / (h - 1).toFloat() else 0f
             for (y in 0 until h) {
-                val gy = ((y * outH) / h).coerceIn(0, outH - 1)
-                val gRow = gy * outW
+                val fy = y * scaleY
+                val gy0 = fy.toInt().coerceIn(0, outH - 1)
+                val gy1 = (gy0 + 1).coerceAtMost(outH - 1)
+                val wy = fy - gy0
+                val gRow0 = gy0 * outW
+                val gRow1 = gy1 * outW
                 out.getPixels(rowPx, 0, w, 0, y, w, 1)
                 for (x in 0 until w) {
-                    val gx = ((x * outW) / w).coerceIn(0, outW - 1)
-                    val gain = gainMap[gRow + gx]
+                    val fx = x * scaleX
+                    val gx0 = fx.toInt().coerceIn(0, outW - 1)
+                    val gx1 = (gx0 + 1).coerceAtMost(outW - 1)
+                    val wx = fx - gx0
+                    val gTop = gainMap[gRow0 + gx0] * (1f - wx) + gainMap[gRow0 + gx1] * wx
+                    val gBot = gainMap[gRow1 + gx0] * (1f - wx) + gainMap[gRow1 + gx1] * wx
+                    val gain = gTop * (1f - wy) + gBot * wy
                     if (gain > 1.005f) {
                         val c = rowPx[x]
                         val r = (c ushr 16) and 0xFF

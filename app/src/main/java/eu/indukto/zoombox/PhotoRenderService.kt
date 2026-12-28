@@ -28,12 +28,10 @@ class PhotoRenderService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP_IF_IDLE && !PhotoRenderQueueManager.hasPendingWork()) {
-            stopGracefully()
-            return START_NOT_STICKY
-        }
         val count = PhotoRenderQueueManager.pendingCount().coerceAtLeast(1)
         val notification = buildNotification(count)
+        // Always enter foreground BEFORE any early stopSelf() to avoid
+        // Android 12-16 ForegroundServiceDidNotStartInTimeException when jobs finish in <200ms.
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(
@@ -44,11 +42,21 @@ class PhotoRenderService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            isRunningForeground = true
         } catch (e: Exception) {
             Log.w(TAG, "startForeground unavailable; continuing in process queue", e)
         }
+        if (intent?.action == ACTION_STOP_IF_IDLE || !PhotoRenderQueueManager.hasPendingWork()) {
+            stopGracefully()
+            return START_NOT_STICKY
+        }
         PhotoRenderQueueManager.kickWorker(applicationContext)
         return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        isRunningForeground = false
+        super.onDestroy()
     }
 
     override fun onTimeout(startId: Int) {
@@ -112,6 +120,8 @@ class PhotoRenderService : Service() {
         private const val NOTIFICATION_ID = 8761
         private const val ACTION_START = "eu.indukto.zoombox.action.RENDER_START"
         private const val ACTION_STOP_IF_IDLE = "eu.indukto.zoombox.action.RENDER_STOP_IF_IDLE"
+        @Volatile
+        private var isRunningForeground = false
 
         fun start(context: Context) {
             val appCtx = context.applicationContext
@@ -129,6 +139,9 @@ class PhotoRenderService : Service() {
 
         fun stopIfIdle(context: Context) {
             if (PhotoRenderQueueManager.hasPendingWork()) return
+            // If startForegroundService() is still in-flight (isRunningForeground == false),
+            // let onStartCommand() call startForeground() + stopGracefully() safely.
+            if (!isRunningForeground) return
             val appCtx = context.applicationContext
             runCatching {
                 appCtx.stopService(Intent(appCtx, PhotoRenderService::class.java))
