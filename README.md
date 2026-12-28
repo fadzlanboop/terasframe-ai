@@ -4,11 +4,11 @@
 
 <div align="center">
 
-# TerasFrame AI Camera (v8.7.4)
+# TerasFrame AI Camera (v8.7.5)
 
 **Kamera AI Android 100% Offline-First dengan Full-Potential Multi-Model AI (U²-Net, DepthAnythingV2, FFNet-40S, Eye-AF + Anti-Blink, Postur & Poster Framing), Transisi Zoom Optik Halus Ala iPhone, dan Paket Restorasi Foto Flagship Lokal.**
 
-![Version 8.7.4](https://img.shields.io/badge/Version-v8.7.4-FFD60A?style=flat-square&logoColor=black)
+![Version 8.7.5](https://img.shields.io/badge/Version-v8.7.5-FFD60A?style=flat-square&logoColor=black)
 ![Android API 29+](https://img.shields.io/badge/Android-API%2029%2B-3DDC84?style=flat-square&logo=android&logoColor=white)
 ![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?style=flat-square&logo=kotlin&logoColor=white)
 ![CameraX + Camera2](https://img.shields.io/badge/Camera-CameraX%20%2B%20Camera2-4285F4?style=flat-square)
@@ -20,7 +20,7 @@
 
 ---
 
-## Fitur Utama (v8.7.4)
+## Fitur Utama (v8.7.5)
 
 ### 1. AI Frame Hunter, Postur/Pose, Poster/Mural & Eye-AF + Anti-Blink
 - **Auto-Prediksi Pemandangan & Karya Visual (Tanpa Sentuh)**: Saat kamera stabil, model visi lokal (`YOLO11m`, `DepthAnythingV2`, `EfficientNet-Lite2`, `DINOv2`, `M-LSD`, `NIMA Aesthetic/Technical`) otomatis mengenali tugu/candi/arsitektur, danau/laut/gunung/senja, bunga/daun, jembatan, potret perjalanan, hingga **poster, mural, papan nama & karya visual** (otomatis membidik lurus simetris agar teks/bingkai tidak terpotong).
@@ -78,6 +78,9 @@ Push ke branch `main` untuk memicu build otomatis di GitHub Actions, atau jalank
 Proyek ini berlisensi **GNU General Public License v3.0 (GPL-3.0)** — lihat file [`LICENSE`](LICENSE).
 - Dikembangkan sebagai proyek independen (`com.terasframe.camera`) di atas fondasi kode sumber terbuka **Zoom Box Camera** (GPL-3.0).
 - Model AI lokal mengikuti lisensi open-source masing-masing (MIT / Apache-2.0 / BSD dari LiteRT Community, darktable-org, MediaPipe, Qualcomm AI Hub, dan Google Gemma).
+
+### v8.7.5 — Perbaikan Null-Safety `heroFocusX`/`heroFocusY` di `VisionAdvisorClient.kt`
+- Memperbaiki tipe *nullable* `Float?` pada `heroFocusX`/`heroFocusY` di `mapResultToScreenCoords` agar kompilasi Release APK di GitHub Actions CI bersih 100%, dengan seluruh perbaikan loading foto ke-3, galeri cepat, dan mode lanskap 360° dari v8.7.4 tetap aktif penuh.
 
 ### v8.7.4 — Perbaikan Loading Foto ke-3, Galeri Instan & Mode Lanskap 360° (AI, Manual, Pilih)
 - **Bebas Macet di Foto ke-3 (Post-Capture & Hardware)**: Mengalihkan `ImageCapture` ke `CAPTURE_MODE_MINIMIZE_LATENCY` (98% JPEG, sensor binned optimal 12–16 MP), menghilangkan eksekusi ganda `FFNet-40S` (kini 1× pass berbagi hasil untuk Cool-Cast Neutralizer & Scene Master), mendaur ulang `DirectByteBuffer` di `SkySceneSegmenter` & `DepthAnythingV2Estimator`, menambahkan *time-budget* termal & *watchdog* 6 detik pada `captureInFlight`, serta melepas tombol shutter segera setelah sensor menangkap gambar tanpa menunggu *post-processing* selesai.

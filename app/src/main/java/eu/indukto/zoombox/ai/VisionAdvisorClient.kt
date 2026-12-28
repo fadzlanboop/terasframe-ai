@@ -3105,11 +3105,13 @@ object VisionAdvisorClient {
                 }
             )
         }
-        val (fx, fy) = mapUprightPointToScreen(result.heroFocusX, result.heroFocusY, snapDeg)
+        val mappedFocus = if (result.heroFocusX != null && result.heroFocusY != null) {
+            mapUprightPointToScreen(result.heroFocusX, result.heroFocusY, snapDeg)
+        } else null
         return result.copy(
             subjects = mappedSubjects,
-            heroFocusX = fx,
-            heroFocusY = fy,
+            heroFocusX = mappedFocus?.first,
+            heroFocusY = mappedFocus?.second,
             orientationSnapDeg = snapDeg
         )
     }
