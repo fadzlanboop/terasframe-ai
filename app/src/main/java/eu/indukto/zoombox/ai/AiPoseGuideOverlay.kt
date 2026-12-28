@@ -302,32 +302,6 @@ fun AiPoseGuideCanvas(
                 }
                 strokePath(body)
             }
-            else -> {
-                // DUO poses
-                drawHead(w * 0.39f, h * 0.26f, w * 0.052f, h * 0.052f)
-                drawHead(w * 0.61f, h * 0.29f, w * 0.050f, h * 0.050f)
-                val body = Path().apply {
-                    // Left person
-                    moveTo(w * 0.28f, h * 0.37f)
-                    quadraticTo(w * 0.39f, h * 0.33f, w * 0.49f, h * 0.37f)
-                    moveTo(w * 0.30f, h * 0.38f)
-                    lineTo(w * 0.32f, h * 0.60f)
-                    lineTo(w * 0.31f, h * 0.87f)
-                    moveTo(w * 0.47f, h * 0.38f)
-                    lineTo(w * 0.46f, h * 0.60f)
-                    lineTo(w * 0.47f, h * 0.87f)
-                    // Right person
-                    moveTo(w * 0.51f, h * 0.40f)
-                    quadraticTo(w * 0.61f, h * 0.36f, w * 0.72f, h * 0.40f)
-                    moveTo(w * 0.53f, h * 0.41f)
-                    lineTo(w * 0.54f, h * 0.62f)
-                    lineTo(w * 0.53f, h * 0.87f)
-                    moveTo(w * 0.70f, h * 0.41f)
-                    lineTo(w * 0.68f, h * 0.62f)
-                    lineTo(w * 0.69f, h * 0.87f)
-                }
-                strokePath(body)
-            }
             "stand_back_view", "stand_archway", "edit_low_angle_power" -> {
                 val headY = if (preset.id == "edit_low_angle_power") 0.18f else 0.25f
                 drawHead(w * 0.50f, h * headY, w * 0.052f, h * 0.050f)
@@ -441,6 +415,32 @@ fun AiPoseGuideCanvas(
                     quadraticTo(w * (0.50f + sep), h * (rightY + 0.08f), w * (0.50f + sep + 0.11f), h * (rightY + 0.12f))
                     moveTo(w * (0.50f + sep + 0.09f), h * (rightY + 0.12f))
                     lineTo(w * (0.50f + sep + 0.08f), h * 0.86f)
+                }
+                strokePath(body)
+            }
+            else -> {
+                // DUO poses
+                drawHead(w * 0.39f, h * 0.26f, w * 0.052f, h * 0.052f)
+                drawHead(w * 0.61f, h * 0.29f, w * 0.050f, h * 0.050f)
+                val body = Path().apply {
+                    // Left person
+                    moveTo(w * 0.28f, h * 0.37f)
+                    quadraticTo(w * 0.39f, h * 0.33f, w * 0.49f, h * 0.37f)
+                    moveTo(w * 0.30f, h * 0.38f)
+                    lineTo(w * 0.32f, h * 0.60f)
+                    lineTo(w * 0.31f, h * 0.87f)
+                    moveTo(w * 0.47f, h * 0.38f)
+                    lineTo(w * 0.46f, h * 0.60f)
+                    lineTo(w * 0.47f, h * 0.87f)
+                    // Right person
+                    moveTo(w * 0.51f, h * 0.40f)
+                    quadraticTo(w * 0.61f, h * 0.36f, w * 0.72f, h * 0.40f)
+                    moveTo(w * 0.53f, h * 0.41f)
+                    lineTo(w * 0.54f, h * 0.62f)
+                    lineTo(w * 0.53f, h * 0.87f)
+                    moveTo(w * 0.70f, h * 0.41f)
+                    lineTo(w * 0.68f, h * 0.62f)
+                    lineTo(w * 0.69f, h * 0.87f)
                 }
                 strokePath(body)
             }

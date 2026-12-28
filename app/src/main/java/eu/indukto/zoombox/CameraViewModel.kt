@@ -2434,7 +2434,7 @@ class CameraViewModel @JvmOverloads constructor(
         val dualCropBox = activeAiDualCropBox
         if (eu.indukto.zoombox.ai.ProCameraPrefs.isDualSaveAiCropEnabled(context) &&
             dualCropBox != null &&
-            residualDigitalZoom < 1.35f &&
+            captureFocalLength <= 35 &&
             framedBitmap.width >= 600 &&
             framedBitmap.height >= 600
         ) {

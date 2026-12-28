@@ -613,7 +613,7 @@ object OnDeviceMlTasteEngine {
                     else -> 0.0f
                 }
                 val inferredGuideline = if (validBmp.height >= validBmp.width) {
-                    GudoGuidelineType.THIRD_VERTICAL.name
+                    GudoGuidelineType.ONE_THIRD_VERTICAL.name
                 } else {
                     GudoGuidelineType.CROSS.name
                 }
