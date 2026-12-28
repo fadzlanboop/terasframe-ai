@@ -1195,7 +1195,7 @@ fun AiViewfinderOverlay(
         }
         val tx = aiState.trackedCenterX
         val ty = aiState.trackedCenterY
-        if (!isOpenScenicBox && angularSpeedDegPerSec <= 22.0f && tx != null && ty != null &&
+        if (!isOpenScenicBox && angularSpeedDegPerSec <= 8.0f && tx != null && ty != null &&
             (abs(tx - visResidualState[3]) > 0.0005f || abs(ty - visResidualState[4]) > 0.0005f)
         ) {
             visResidualState[3] = tx

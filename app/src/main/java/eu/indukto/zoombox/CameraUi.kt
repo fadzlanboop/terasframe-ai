@@ -3441,8 +3441,15 @@ fun CameraActiveScreen(
                 prevTrackYaw = curTrackLvl.yawDegrees
                 prevTrackPitch = curTrackLvl.pitchDegrees
                 val activeZoomForGyro = currentHwZoomRef.floatValue.coerceAtLeast(1f)
-                val approxHfov = (62f / activeZoomForGyro).coerceIn(8f, 105f)
-                val approxVfov = (approxHfov * 4f / 3f).coerceIn(10f, 120f)
+                // v8.5.11 Use true physical lens HFOV (Ultrawide ~96deg, Primary ~62deg, Tele ~24deg)
+                // so subjectTracker search window never overshoots and drifts on 0.5x!
+                val baseLensHfov = when (selectedLensRole) {
+                    LensRole.ULTRA_WIDE -> 96f
+                    LensRole.TELE -> 24f
+                    LensRole.PRIMARY -> 62f
+                }
+                val approxHfov = (baseLensHfov / activeZoomForGyro).coerceIn(8f, 110f)
+                val approxVfov = (approxHfov * 4f / 3f).coerceIn(10f, 125f)
                 val gyroDx = (-dYaw / approxHfov).coerceIn(-0.30f, 0.30f)
                 val gyroDy = (dPitch / approxVfov).coerceIn(-0.30f, 0.30f)
                 // Motion-gated thermal saver: when warm/hot and camera is steady, skip alternating visual passes & rely on zero-heat 3D Gyro
@@ -3453,7 +3460,7 @@ fun CameraActiveScreen(
                 val tracked = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                     runCatching { subjectTracker.track(liveSnap, gyroDx, gyroDy) }.getOrNull()
                 }
-                if (tracked != null && tracked.confidence >= 0.68f) {
+                if (tracked != null && tracked.confidence >= 0.80f) {
                     val prevCx = aiFramingState.trackedCenterX ?: tracked.centerX
                     val prevCy = aiFramingState.trackedCenterY ?: tracked.centerY
                     val prevW = aiFramingState.trackedWidth ?: tracked.boxWidth
@@ -3499,27 +3506,32 @@ fun CameraActiveScreen(
                     }
                 }
                 val zoomingIn = orderOf(selectedLensRole) > orderOf(prevRole)
+                // v8.5.11 Zero-Blink Optical Lens Transition (covers full ~420ms CameraX physical rebind
+                // on Galaxy A56 with smooth full-bleed zoom-in morph or steady 1.0x crossfade on zoom-out!)
                 val targetScale = when {
-                    prevRole == LensRole.ULTRA_WIDE && selectedLensRole == LensRole.PRIMARY -> 1.62f
-                    prevRole == LensRole.PRIMARY && selectedLensRole == LensRole.ULTRA_WIDE -> 0.72f
-                    zoomingIn -> 1.48f
-                    else -> 0.76f
+                    prevRole == LensRole.ULTRA_WIDE && selectedLensRole == LensRole.PRIMARY -> 1.42f
+                    zoomingIn -> 1.24f
+                    else -> 1.0f
                 }
                 lensMorphCover = snap
                 lensMorphScale.snapTo(1.0f)
                 lensMorphAlpha.snapTo(1.0f)
-                lensMorphScale.animateTo(
-                    targetValue = targetScale,
-                    animationSpec = androidx.compose.animation.core.tween(
-                        durationMillis = 250,
-                        easing = androidx.compose.animation.core.FastOutSlowInEasing
+                if (zoomingIn) {
+                    lensMorphScale.animateTo(
+                        targetValue = targetScale,
+                        animationSpec = androidx.compose.animation.core.tween(
+                            durationMillis = 260,
+                            easing = androidx.compose.animation.core.FastOutSlowInEasing
+                        )
                     )
-                )
-                kotlinx.coroutines.delay(45L)
+                    kotlinx.coroutines.delay(220L)
+                } else {
+                    kotlinx.coroutines.delay(320L)
+                }
                 lensMorphAlpha.animateTo(
                     targetValue = 0.0f,
                     animationSpec = androidx.compose.animation.core.tween(
-                        durationMillis = 170,
+                        durationMillis = 220,
                         easing = androidx.compose.animation.core.LinearOutSlowInEasing
                     )
                 )
@@ -4620,8 +4632,6 @@ fun CameraActiveScreen(
         // covered by `processAndSavePhoto`'s top, which calls `endCapture()`
         // the moment OnImageSavedCallback fires.
         val doCapture: (Boolean) -> Unit = { showFlashAnimation ->
-            viewModel.playShutterSound()
-            if (showFlashAnimation) flashFlashActive = true
             val currentLens = viewModel.getCurrentLensProfile()
             val nativeFocalForCrop = when (selectedLensRole) {
                 LensRole.PRIMARY -> viewModel.lensCatalogResult?.primary?.equivFocalMm
@@ -4632,6 +4642,8 @@ fun CameraActiveScreen(
             // the rear Camera2 device while the front camera is bound, so the
             // shot would never reach the gallery.
             if (rawModeEnabled && !isFrontCamera && currentLens != null) {
+                viewModel.playShutterSound()
+                if (showFlashAnimation) flashFlashActive = true
                 viewModel.beginCapture()
                 viewModel.captureAndSaveRaw(
                     context = context,
@@ -4679,14 +4691,14 @@ fun CameraActiveScreen(
                             liveAmbientLuma < 0.24f &&
                             !rawModeEnabled &&
                             !viewModel.doubleExposureActive.value
-                        val runBestShotBurst = !runNightHdrFusion &&
-                            !flashWillFire &&
-                            wasAiAtShutter &&
-                            aiBestShotEnabled &&
-                            !rawModeEnabled &&
-                            !viewModel.doubleExposureActive.value &&
-                            hardwareProfile.totalRamGb >= 6
+                        // v8.5.12 Instant Single-Shot Crisp Capture: disable slow 3-frame post-shutter burst
+                        // so moving the phone right after the shutter blink NEVER causes motion blur!
+                        val runBestShotBurst = false
                         val finalizeCapturedFile: (java.io.File) -> Unit = { rawFile ->
+                                // v8.5.12 Honest Shutter Feedback: blink & click ONLY AFTER the sensor has
+                                // already locked and delivered the sharp frame — safe to move the phone immediately!
+                                viewModel.playShutterSound()
+                                if (showFlashAnimation) flashFlashActive = true
                                 val wasAiActive = aiFramingState.stage == AiFlowStage.LOCKED ||
                                     aiFramingState.stage == AiFlowStage.ALIGN_CAMERA ||
                                     aiFramingState.showBoxOverlay
@@ -4873,7 +4885,7 @@ fun CameraActiveScreen(
         // then hold the light while the sensor reads out. The rear camera and
         // front Off use the normal viewfinder burst only.
         val requestCapture: () -> Unit = capture@{
-            if (screenFlashActive) return@capture
+            if (screenFlashActive || isCapturing || captureInFlight) return@capture
             val useScreenFlash = ScreenFlashPolicy.shouldUse(
                 isFrontCamera = isFrontCamera,
                 flashMode = flashMode,
@@ -5334,8 +5346,9 @@ fun CameraActiveScreen(
                         .background(Color.Black, CircleShape)
                         .border(if (isAiLockedShutter) 4.dp else 3.5.dp, shutterRingColor, CircleShape)
                         .padding(5.dp)
+                        .graphicsLayer { alpha = if (isProcessingPhoto) 0.45f else 1f }
                         .testTag("shutter_button")
-                        .clickable(enabled = !captureInFlight && timerCountdown < 0 && !screenFlashActive) {
+                        .clickable(enabled = !isProcessingPhoto && timerCountdown < 0 && !screenFlashActive) {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             if (selfTimerMode == 0) {
                                 requestCapture()

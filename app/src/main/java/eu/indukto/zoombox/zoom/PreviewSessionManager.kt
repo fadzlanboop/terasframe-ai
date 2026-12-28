@@ -293,7 +293,11 @@ class PreviewSessionManager(
             Log.i("LensSwitch", "bind SKIP unhealthy | physical=$physicalCameraId logical=$logicalCameraId (logical fallback)")
         }
 
+        val previewAspectSelector = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+            .build()
         val preview = Preview.Builder()
+            .setResolutionSelector(previewAspectSelector)
             .apply {
                 if (usePhysicalLens) {
                     val camera2Ext = Camera2Interop.Extender(this)
@@ -307,7 +311,7 @@ class PreviewSessionManager(
             .apply { setSurfaceProvider(surfaceProvider) }
 
         val newImageCapture = ImageCapture.Builder()
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
             .setJpegQuality(100)
             .setResolutionSelector(buildStillResolutionSelector(maxOptimalCapturePixels))
             .setTargetRotation(rotation)
@@ -908,13 +912,17 @@ class PreviewSessionManager(
     ): BindResult? {
         val rotation = context.displayRotation
 
+        val previewAspectSelector = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+            .build()
         val preview = Preview.Builder()
+            .setResolutionSelector(previewAspectSelector)
             .apply { applyTargetFrameRate(this, defaultCameraCharacteristics(isFrontCamera), prefer60FpsPreview) }
             .build()
             .apply { setSurfaceProvider(surfaceProvider) }
 
         val updatedImageCapture = ImageCapture.Builder()
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
             .setJpegQuality(100)
             .setResolutionSelector(buildStillResolutionSelector(maxOptimalCapturePixels))
             .setTargetRotation(rotation)

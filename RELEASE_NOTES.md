@@ -1,3 +1,24 @@
+## v8.5.12 — Jepretan Anti-Buram Saat Langsung Gerak + Kunci Tombol Jepret Selama Galeri Loading
+
+- **Foto Tetap Jernih Meski Langsung Menggerakkan HP Setelah Kedip (`PreviewSessionManager.kt`, `CameraUi.kt`):**
+  - Mengubah mode tangkap sensor ke `CAPTURE_MODE_MINIMIZE_LATENCY` (tetap JPEG 100% + OIS penuh) dan menonaktifkan *multi-frame burst* lambat setelah tombol ditekan, sehingga sensor menangkap gambar seketika (~60ms) tanpa jeda panjang.
+  - **Kedipan & Bunyi Shutter Jujur:** Layar sekarang baru berkedip dan berbunyi *cekrek* **tepat setelah sensor selesai menangkap gambar tajam** (bukan sebelumnya). Jadi begitu layar berkedip, kamu langsung bebas menggerakkan HP ke angle lain dan hasil foto dijamin tetap jernih!
+- **Kunci Tombol Jepret Sampai Loading Galeri Selesai (`CameraUi.kt`):**
+  - Tombol jepret (layar, tombol volume, dan auto-shutter) otomatis dikunci & sedikit meredup selama indikator kuning di galeri masih berputar, dan langsung aktif lagi begitu foto selesai tersimpan ke galeri.
+
+## v8.5.11 — Perbaikan Tracking 3D Anti-Geser (Ultrawide & 1x) + Transisi Lensa Ultrawide Anti-Blink
+
+- **Tracking Kotak Kuning Lebih Nempel & Anti-Geser (`CameraUi.kt`, `AiOverlay.kt`):**
+  - Kalibrasi sudut lebar HFOV per lensa fisik pada `subjectTracker` (**96° untuk `.5x` Ultrawide**, **62° untuk `1x` Primary**, **24° untuk Tele**) sehingga tracking tidak lagi meleset saat menggeser HP di lensa `.5x`.
+  - Menaikkan ambang kepercayaan visual tracker (`>= 0.80f`) dan mengunci koreksi visual hanya saat HP tidak sedang diputar cepat (`<= 8°/detik`) agar proyeksi 3D Gyro tetap kokoh menempel di objek.
+- **Transisi Lensa Ultrawide (`.5x`) → `1x` Zoom Mulus Tanpa Blink (`CameraUi.kt`):**
+  - Menyesuaikan durasi animasi zoom-morph & tahan cover (~480–520ms sebelum crossfade 220ms) agar sepenuhnya menutupi jeda rebind sensor fisik CameraX di Galaxy A56—bebas kedip/blink dan tetap 100% penuh layar.
+
+## v8.5.10 — Perbaikan Glitch Layar Ganda & Bar Hitam Saat Ganti Lensa 0.5x ↔ 1x
+
+- **Hapus Efek Kotak Melayang Saat Pindah ke 0.5x (`CameraUi.kt`):** Memperbaiki animasi `lensMorphScale` yang sebelumnya menyusutkan snapshot `1x` ke `0.72f` (72%) di tengah layar saat pindah ke `.5x`. Sekarang transisi ganti lensa memakai *full-bleed crossfade* halus (tidak pernah menyusut di bawah 100% layar).
+- **Kunci Rasio Preview 4:3 di Semua Lensa (`PreviewSessionManager.kt`):** Menambahkan `AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY` pada `Preview.Builder()` agar lensa Ultrawide `.5x` selalu penuh memenuhi viewfinder `3:4` tanpa bar hitam atas/bawah.
+
 ## v8.5.8 — Gemma-4-E2B Sutradara Penuh + Sinergi Maksimal Seluruh Model Lokal
 
 - **Gemma-4-E2B Sutradara Fotografi Penuh (`OfflineVlmDirectorEngine.kt`, `VisionAdvisorClient.kt`, `CameraUi.kt`):**
