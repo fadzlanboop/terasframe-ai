@@ -3691,9 +3691,9 @@ object VisionAdvisorClient {
             }
             val groupZoom = snapToOpticalCrispStep(
                 when {
-                    isNaturalFrameScene -> (0.58f / groupSpan.coerceAtLeast(0.22f)).coerceIn(1.8f, safeCeiling)
-                    isTrueWideGroup -> (0.64f / groupSpan.coerceAtLeast(0.42f)).coerceIn(1.25f, min(safeCeiling, 2.0f))
-                    else -> (0.62f / groupSpan.coerceAtLeast(0.22f)).coerceIn(1.35f, safeCeiling)
+                    isNaturalFrameScene -> (0.78f / groupSpan.coerceAtLeast(0.20f)).coerceIn(2.0f, safeCeiling)
+                    isTrueWideGroup -> (0.84f / groupSpan.coerceAtLeast(0.32f)).coerceIn(1.55f, min(safeCeiling, 3.2f))
+                    else -> (0.82f / groupSpan.coerceAtLeast(0.20f)).coerceIn(1.70f, safeCeiling)
                 },
                 safeCeiling
             )
@@ -4905,17 +4905,18 @@ object VisionAdvisorClient {
         // (like bottles, people, poles) aren't underestimated as "close".
         val geomSpan = (areaSpan * 0.55f + maxSpan * 0.45f).coerceIn(0.06f, 0.90f)
         val targetFill = when (category) {
-            SceneCategory.LANDSCAPE, SceneCategory.SKY -> 0.64f
-            SceneCategory.PORTRAIT -> 0.54f
-            else -> 0.62f
+            SceneCategory.LANDSCAPE, SceneCategory.SKY -> 0.78f
+            SceneCategory.PORTRAIT -> 0.68f
+            else -> 0.80f
         }
         val pyramidDepth = if (category == SceneCategory.SKY || category == SceneCategory.LANDSCAPE) {
             1.0f
         } else {
             estimatePyramidDepthFactor(box, horizonY, pitchDegrees)
         }
-        // Pyramid perspective boost: distant objects higher in the inverted pyramid zoom closer
-        val depthBoost = (1.0f + (pyramidDepth - 1.0f) * 0.42f).coerceIn(1.0f, 1.58f)
+        // v8.7.2: Stronger distance-adaptive boost so genuinely distant subjects (small boxes)
+        // zoom cleanly to 2.2x-4.5x instead of getting stuck at timid ~1.35x (31mm).
+        val depthBoost = (1.0f + (pyramidDepth - 1.0f) * 0.55f).coerceIn(1.0f, 1.75f)
         val raw = ((targetFill / geomSpan) * depthBoost).coerceIn(1.25f, 5.0f)
         return (kotlin.math.round(raw * 20f) / 20f).coerceIn(1.25f, 5.0f)
     }

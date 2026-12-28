@@ -796,21 +796,22 @@ private fun SettingsContent(
                                         mlBrain.avgZoomBias,
                                         mlBrain.avgEvBias
                                     )
+                                    val presetLabel = if (isIndonesian) mlBrain.activePresetLabelId else mlBrain.activePresetLabelEn
                                     val statsLine = if (isIndonesian) {
                                         if (!mlBrain.enabled) {
                                             "Nonaktif — AI tidak mencatat pola fotomu."
                                         } else if (mlBrain.totalSamples == 0) {
-                                            "Aktif · Siap belajar dari jepretan, koreksi manual EV/zoom, & sidik visual DINOv2."
+                                            "Preset Awal: $presetLabel (${mlBrain.seededPresetScenes} adegan pro aktif) · ${mlBrain.positivePrototypes}+ sidik visual DINOv2 pribadi. Siap memandu dari jepretan pertama & belajar dari fotomu."
                                         } else {
-                                            "${mlBrain.totalSamples} sampel (${mlBrain.manualCorrections} koreksi manual) · ${mlBrain.positivePrototypes}+/${mlBrain.negativePrototypes}- visual DINOv2 · ${mlBrain.learnedScenes} adegan\nFavorit: $favGuide · $favEmph · $biasStr"
+                                            "Preset Awal: $presetLabel · ${mlBrain.totalSamples} sampel (${mlBrain.manualCorrections} koreksi) · ${mlBrain.positivePrototypes}+/${mlBrain.negativePrototypes}- visual DINOv2 · ${mlBrain.learnedScenes} adegan\nFavorit: $favGuide · $favEmph · $biasStr"
                                         }
                                     } else {
                                         if (!mlBrain.enabled) {
                                             "Paused — AI is not recording your framing habits."
                                         } else if (mlBrain.totalSamples == 0) {
-                                            "Active · Ready to learn from captures, manual EV/zoom edits & DINOv2 visual taste."
+                                            "Initial Preset: $presetLabel (${mlBrain.seededPresetScenes} pro scenes active) · ${mlBrain.positivePrototypes}+ personal DINOv2 embeddings. Ready from shot #1 & adapts to your shots."
                                         } else {
-                                            "${mlBrain.totalSamples} samples (${mlBrain.manualCorrections} manual edits) · ${mlBrain.positivePrototypes}+/${mlBrain.negativePrototypes}- DINOv2 taste · ${mlBrain.learnedScenes} scenes\nFav: $favGuide · $favEmph · $biasStr"
+                                            "Initial Preset: $presetLabel · ${mlBrain.totalSamples} samples (${mlBrain.manualCorrections} edits) · ${mlBrain.positivePrototypes}+/${mlBrain.negativePrototypes}- DINOv2 taste · ${mlBrain.learnedScenes} scenes\nFav: $favGuide · $favEmph · $biasStr"
                                         }
                                     }
                                     Text(
@@ -824,6 +825,42 @@ private fun SettingsContent(
                                             progress = { mlBrain.levelProgress },
                                             modifier = Modifier.fillMaxWidth()
                                         )
+                                        Spacer(Modifier.height(8.dp))
+                                        Text(
+                                            text = if (isIndonesian) "Preset Awal Bank Gaya DINOv2" else "DINOv2 Initial Style Bank Preset",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(top = 4.dp)
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            OnDeviceMlTasteEngine.availablePresets.forEach { preset ->
+                                                val selected = mlBrain.activePresetId == preset.id
+                                                FilterChip(
+                                                    selected = selected,
+                                                    enabled = !isImportingRefs,
+                                                    onClick = {
+                                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                        OnDeviceMlTasteEngine.selectInitialPreset(context, preset.id)
+                                                        refImportMessage = if (isIndonesian) {
+                                                            "Preset awal '${preset.labelId}' diterapkan (10 adegan pro)."
+                                                        } else {
+                                                            "Initial preset '${preset.labelEn}' applied (10 pro scenes)."
+                                                        }
+                                                    },
+                                                    label = {
+                                                        Text(
+                                                            text = if (isIndonesian) preset.labelId else preset.labelEn,
+                                                            style = MaterialTheme.typography.labelMedium
+                                                        )
+                                                    }
+                                                )
+                                            }
+                                        }
                                     }
                                     refImportMessage?.let { msg ->
                                         Text(

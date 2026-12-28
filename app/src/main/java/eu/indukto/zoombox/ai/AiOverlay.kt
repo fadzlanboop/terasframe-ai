@@ -5,6 +5,8 @@ import eu.indukto.zoombox.zoom.LensRole
 import android.graphics.Bitmap
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
@@ -1031,7 +1033,8 @@ fun AiViewfinderOverlay(
     nativeFocalMm: Float = 24f,
     onApplyEvNudge: (Float) -> Unit = {},
     onEmphasisChange: (AiEmphasisMode) -> Unit = {},
-    onConfirmGudoZoom: (Float) -> Unit = {}
+    onConfirmGudoZoom: (Float) -> Unit = {},
+    liveHwZoomProvider: () -> Float = { 1.0f }
 ) {
     val animatedRollState = animateFloatAsState(
         targetValue = levelState.rollDegrees,
@@ -1498,33 +1501,45 @@ fun AiViewfinderOverlay(
             }
         }
 
-        // 0B. Reference-video 3-phase LOCKED animation:
-        //   Reference-video (1000235068.mp4) 3-phase Bloom-Hold-Zoom LOCKED animation:
-        //   Phase 1 (0..620ms):     Glowing center circle (00:03) blooms outward into rounded-rect crop preview (00:04)
-        //   Phase 2 (620..1100ms):  Calm iOS hold on crop preview with 60% outer dim mask so cut-out clutter is unmistakable
-        //   Phase 3 (1100..1820ms): Frame smoothly expands to full viewfinder (1.0) in 1:1 sync with VSync hardware zoom-in (00:05)
-        val frameApproachAnim = remember(aiState.stage, result) { Animatable(0f) }
-        val zoomExpandAnim = remember(aiState.stage, result) { Animatable(0f) }
+        // v8.7.2: Single Continuous Tracking Box -> 1:1 Lens-Coupled Expansion (ZERO new yellow box!)
+        // Remembers the exact last ALIGN_CAMERA tracking box geometry so LOCKED picks up the exact same
+        // yellow frame pixel-for-pixel and expands it smoothly outward in lockstep with liveHwZoomProvider().
+        val lastAlignBoxCxRef = remember { mutableFloatStateOf(0.5f) }
+        val lastAlignBoxCyRef = remember { mutableFloatStateOf(0.5f) }
+        val lastAlignBoxWRef = remember { mutableFloatStateOf(0.36f) }
+        val lastAlignBoxHRef = remember { mutableFloatStateOf(0.38f) }
+        val lockStartZoomRef = remember { mutableFloatStateOf(1.0f) }
+        val fallbackExpandAnim = remember(aiState.stage, result) { Animatable(0f) }
+
         LaunchedEffect(aiState.stage, result) {
             if (aiState.stage == AiFlowStage.LOCKED && result != null) {
-                frameApproachAnim.snapTo(0f)
-                zoomExpandAnim.snapTo(0f)
-                // Phase 1: Morph & bloom outward from the locked center orb into the AI crop rectangle (620ms, iOS fluid)
-                frameApproachAnim.animateTo(
+                lockStartZoomRef.floatValue = liveHwZoomProvider().coerceAtLeast(1.0f)
+                fallbackExpandAnim.snapTo(0f)
+                // Brief 140ms lock-chime beat matching CameraUi hardware zoom start, then fallback curve
+                // (used only when hardware zoom delta is tiny, e.g. front camera or 1.0x target)
+                delay(140L)
+                fallbackExpandAnim.animateTo(
                     targetValue = 1f,
-                    animationSpec = tween(durationMillis = 620, easing = SmoothMorphEasing)
-                )
-                // Phase 2: Calm hold on target crop preview so framing is clearly readable (480ms)
-                delay(480L)
-                // Phase 3: Expand frame to full viewfinder edges simultaneously with VSync hardware zoom-in (720ms)
-                zoomExpandAnim.animateTo(
-                    targetValue = 1f,
-                    animationSpec = tween(durationMillis = 720, easing = SmoothMorphEasing)
+                    animationSpec = tween(durationMillis = 560, easing = SmoothMorphEasing)
                 )
             }
         }
         val lockedUiRevealed by remember(aiState.stage, result) {
-            derivedStateOf { zoomExpandAnim.value >= 0.65f }
+            derivedStateOf {
+                val res = result
+                if (aiState.stage != AiFlowStage.LOCKED || res == null) {
+                    false
+                } else {
+                    val startZ = lockStartZoomRef.floatValue.coerceAtLeast(1.0f)
+                    val targetZ = res.suggestedZoom.coerceIn(1.0f, 5.0f)
+                    val lensT = if (aiState.autoZoomEnabled && targetZ > startZ + 0.08f) {
+                        ((liveHwZoomProvider() - startZ) / (targetZ - startZ)).coerceIn(0f, 1f)
+                    } else {
+                        fallbackExpandAnim.value
+                    }
+                    maxOf(lensT, fallbackExpandAnim.value * 0.85f) >= 0.72f
+                }
+            }
         }
         // 4b. 1-Tap Multi-Subject Switcher Chips during ALIGN_CAMERA (switch hero instantly before lock)
         AnimatedVisibility(
@@ -1594,44 +1609,44 @@ fun AiViewfinderOverlay(
 
         AnimatedVisibility(
             visible = aiState.stage == AiFlowStage.LOCKED && aiState.showBoxOverlay && result != null,
-            enter = fadeIn(tween(260, easing = SmoothMorphEasing)),
-            exit = fadeOut(tween(420, easing = SmoothMorphEasing)),
+            enter = EnterTransition.None,
+            exit = fadeOut(tween(240, easing = SmoothMorphEasing)),
             modifier = Modifier.fillMaxSize()
         ) {
             val lockedRes = result ?: return@AnimatedVisibility
-            val targetCropFrac = (1f / lockedRes.suggestedZoom.coerceIn(1.25f, 4.2f)).coerceIn(0.32f, 0.78f)
             val reusableHolePath = remember { Path() }
-            // Read anim values strictly inside Canvas draw phase -> 0 Compose recompositions, pure 60/120fps GPU draw!
+            // v8.7.2: Pure 60/120fps GPU Canvas draw — expands the EXACT tracking box in 1:1 sync with live lens zoom!
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val bloomT = frameApproachAnim.value
-                val expandT = zoomExpandAnim.value
-                val orbStartW = (44.dp.toPx() / size.width.coerceAtLeast(1f)).coerceIn(0.08f, 0.16f)
-                val orbStartH = (44.dp.toPx() / size.height.coerceAtLeast(1f)).coerceIn(0.06f, 0.14f)
-                val curFracW = if (expandT <= 0f) {
-                    orbStartW + (targetCropFrac - orbStartW) * bloomT
+                val startZ = lockStartZoomRef.floatValue.coerceAtLeast(1.0f)
+                val targetZ = lockedRes.suggestedZoom.coerceIn(1.0f, 5.0f)
+                val liveZ = liveHwZoomProvider().coerceAtLeast(1.0f)
+                val expandT = if (aiState.autoZoomEnabled && targetZ > startZ + 0.08f) {
+                    // Direct 1:1 optical ratio progress as hardware lens zooms from startZ -> targetZ
+                    val logNum = kotlin.math.ln((liveZ / startZ).coerceAtLeast(1f).toDouble())
+                    val logDen = kotlin.math.ln((targetZ / startZ).coerceAtLeast(1.01f).toDouble())
+                    (logNum / logDen).toFloat().coerceIn(0f, 1f)
                 } else {
-                    targetCropFrac + (1f - targetCropFrac) * expandT
+                    fallbackExpandAnim.value
                 }
-                val curFracH = if (expandT <= 0f) {
-                    orbStartH + (targetCropFrac - orbStartH) * bloomT
-                } else {
-                    targetCropFrac + (1f - targetCropFrac) * expandT
-                }
-                val dimAlpha = if (expandT <= 0f) {
-                    (0.58f * (0.45f + 0.55f * bloomT)).coerceIn(0f, 0.60f)
-                } else {
-                    (0.58f * (1f - expandT)).coerceIn(0f, 0.60f)
-                }
+
+                val startCx = lastAlignBoxCxRef.floatValue.coerceIn(0.15f, 0.85f)
+                val startCy = lastAlignBoxCyRef.floatValue.coerceIn(0.15f, 0.85f)
+                val startW = lastAlignBoxWRef.floatValue.coerceIn(0.16f, 0.82f)
+                val startH = lastAlignBoxHRef.floatValue.coerceIn(0.16f, 0.82f)
+
+                // Smoothly expand the exact tracking box from its locked position/size to full viewfinder (1.0)
+                val curFracW = startW + (1f - startW) * expandT
+                val curFracH = startH + (1f - startH) * expandT
+                val curCx = startCx + (0.5f - startCx) * expandT
+                val curCy = startCy + (0.5f - startCy) * expandT
 
                 val fw = size.width * curFracW
                 val fh = size.height * curFracH
-                val fl = ((size.width - fw) * 0.5f).coerceAtLeast(0f)
-                val ft = ((size.height - fh) * 0.5f).coerceAtLeast(0f)
-                // Morph smoothly from a perfect circle (orb at 00:03) to 24dp rounded-rect (00:04) to 18dp edge glow (00:05)
-                val circleR = minOf(fw, fh) * 0.5f
-                val rectR = 24.dp.toPx() * (1f - expandT * 0.25f)
-                val corner = circleR + (rectR - circleR) * bloomT
+                val fl = (curCx * size.width - fw * 0.5f).coerceIn(0f, (size.width - fw).coerceAtLeast(0f))
+                val ft = (curCy * size.height - fh * 0.5f).coerceIn(0f, (size.height - fh).coerceAtLeast(0f))
+                val corner = 14.dp.toPx() * (1f - expandT)
 
+                val dimAlpha = (0.28f * (1f - expandT)).coerceIn(0f, 0.28f)
                 if (dimAlpha > 0.01f) {
                     reusableHolePath.reset()
                     reusableHolePath.addRoundRect(
@@ -1648,10 +1663,14 @@ fun AiViewfinderOverlay(
                     }
                 }
 
-                // Clean Framed/GudoCam solid yellow frame during zoom expand — fades out completely once zoomed (zero rainbow AI glow!)
-                val frameAlpha = (1f - expandT).coerceIn(0f, 1f)
+                // Keep the exact tracking border crisp while expanding with the lens, then dissolve cleanly at the edges
+                val frameAlpha = if (expandT < 0.78f) {
+                    1f
+                } else {
+                    (1f - (expandT - 0.78f) / 0.22f).coerceIn(0f, 1f)
+                }
                 if (frameAlpha > 0.02f) {
-                    val strokePx = 2.4.dp.toPx()
+                    val strokePx = 2.8.dp.toPx()
                     drawRoundRect(
                         color = AccentYellow,
                         topLeft = Offset(fl + strokePx / 2f, ft + strokePx / 2f),
@@ -2037,9 +2056,9 @@ fun AiViewfinderOverlay(
         // 4. STAGE 2: Object-Fitted Thick Yellow Rounded Frame + AI Composition Target '+'
         AnimatedVisibility(
             visible = aiState.stage == AiFlowStage.ALIGN_CAMERA && result != null,
-            enter = fadeIn(tween(340, easing = SmoothMorphEasing)) +
-                scaleIn(tween(380, easing = SmoothMorphEasing), initialScale = 0.94f),
-            exit = fadeOut(tween(220, easing = SmoothMorphEasing)),
+            enter = fadeIn(tween(300, easing = SmoothMorphEasing)) +
+                scaleIn(tween(340, easing = SmoothMorphEasing), initialScale = 0.94f),
+            exit = ExitTransition.None,
             modifier = Modifier.fillMaxSize()
         ) {
             // Silky critically-damped spring (high stiffness + 0.94 damping = 60/120fps buttery glide, zero bounce)
@@ -2069,8 +2088,13 @@ fun AiViewfinderOverlay(
             val baseH = activeSubBox?.height ?: 0.26f
             val liveW = aiState.trackedWidth?.takeIf { abs(it - baseW) <= 0.18f } ?: baseW
             val liveH = aiState.trackedHeight?.takeIf { abs(it - baseH) <= 0.18f } ?: baseH
-            val boxWFrac = (((baseW * 0.55f + liveW * 0.45f) * 1.04f)).coerceIn(0.13f, 0.34f)
-            val boxHFrac = (((baseH * 0.55f + liveH * 0.45f) * 1.02f)).coerceIn(0.14f, 0.36f)
+            // v8.7.2: Couple yellow tracking box size to the actual optical target crop (1 / suggestedZoom)
+            // so the box visually reflects the real zoom magnification and expands seamlessly into LOCKED!
+            val targetZoomFrac = (1f / (result?.suggestedZoom ?: 1.8f).coerceIn(1.25f, 5.0f)).coerceIn(0.20f, 0.76f)
+            val rawWFrac = (baseW * 0.55f + liveW * 0.45f)
+            val rawHFrac = (baseH * 0.55f + liveH * 0.45f)
+            val boxWFrac = (targetZoomFrac * 0.65f + rawWFrac * 0.35f).coerceIn(0.18f, 0.72f)
+            val boxHFrac = (targetZoomFrac * 0.65f + rawHFrac * 0.35f).coerceIn(0.18f, 0.72f)
             Box(modifier = Modifier.fillMaxSize()) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     // Permanently centered '+' crosshair at exact viewfinder center (0.5, 0.5)
@@ -2086,8 +2110,8 @@ fun AiViewfinderOverlay(
                     drawLine(gridCol, Offset(0f, size.height * 2f / 3f), Offset(size.width, size.height * 2f / 3f), gStroke)
 
                     // Object-fitted snug yellow rounded frame wrapping the real subject cleanly
-                    val boxW = (size.width * boxWFrac).coerceIn(56.dp.toPx(), size.width * 0.36f)
-                    val boxH = (size.height * boxHFrac).coerceIn(62.dp.toPx(), size.height * 0.38f)
+                    val boxW = (size.width * boxWFrac).coerceIn(58.dp.toPx(), size.width * 0.76f)
+                    val boxH = (size.height * boxHFrac).coerceIn(64.dp.toPx(), size.height * 0.76f)
                     val halfW = boxW * 0.5f
                     val halfH = boxH * 0.5f
 
@@ -2096,6 +2120,14 @@ fun AiViewfinderOverlay(
                         .coerceIn(halfW + 8.dp.toPx(), size.width - halfW - 8.dp.toPx())
                     val boxCy = (animBoxYState.value * size.height)
                         .coerceIn(halfH + 62.dp.toPx(), size.height - halfH - 24.dp.toPx())
+
+                    // Record exact normalized tracking box geometry for seamless 0-frame handoff into LOCKED lens expansion
+                    if (size.width > 1f && size.height > 1f) {
+                        lastAlignBoxCxRef.floatValue = (boxCx / size.width).coerceIn(0.15f, 0.85f)
+                        lastAlignBoxCyRef.floatValue = (boxCy / size.height).coerceIn(0.15f, 0.85f)
+                        lastAlignBoxWRef.floatValue = (boxW / size.width).coerceIn(0.16f, 0.82f)
+                        lastAlignBoxHRef.floatValue = (boxH / size.height).coerceIn(0.16f, 0.82f)
+                    }
 
                     val frameColor = if (isInsideTarget) LevelGreen else AccentYellow
                     val cornerPx = 14.dp.toPx()

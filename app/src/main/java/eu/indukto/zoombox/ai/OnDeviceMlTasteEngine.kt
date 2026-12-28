@@ -30,7 +30,45 @@ object OnDeviceMlTasteEngine {
 
     private const val PREFS_NAME = "terasframe_ml_brain_prefs_v7"
     private const val KEY_ENABLED = "ml_self_learning_enabled"
+    private const val KEY_PRESET_ID = "ml_initial_style_preset_id"
     private const val BRAIN_FILENAME = "terasframe_ml_brain_v7.json"
+    private const val PRESET_ASSET = "dinov2_style_bank_presets.json"
+
+    const val PRESET_EDITORIAL_NATURAL = "editorial_natural"
+    const val PRESET_GOLDEN_CINEMATIC = "golden_cinematic"
+    const val PRESET_STREET_MINIMAL = "street_minimal"
+
+    data class StyleBankPresetOption(
+        val id: String,
+        val labelId: String,
+        val labelEn: String,
+        val descriptionId: String,
+        val descriptionEn: String
+    )
+
+    val availablePresets: List<StyleBankPresetOption> = listOf(
+        StyleBankPresetOption(
+            id = PRESET_EDITORIAL_NATURAL,
+            labelId = "Editorial Natural",
+            labelEn = "Editorial Natural",
+            descriptionId = "Gaya DSLR & iPhone bersih, highlight aman, komposisi seimbang.",
+            descriptionEn = "Clean DSLR & iPhone editorial taste, safe highlights, balanced framing."
+        ),
+        StyleBankPresetOption(
+            id = PRESET_GOLDEN_CINEMATIC,
+            labelId = "Hangat Senja",
+            labelEn = "Golden Cinematic",
+            descriptionId = "Nuansa golden hour hangat, framing lebih rapat, proteksi langit kuat.",
+            descriptionEn = "Warm golden-hour aesthetic, tighter compression, strong sky protection."
+        ),
+        StyleBankPresetOption(
+            id = PRESET_STREET_MINIMAL,
+            labelId = "Street & Arsitektur",
+            labelEn = "Street & Architecture",
+            descriptionId = "Simetri tegas, leading lines, kontras bersih untuk gedung, poster & jalanan.",
+            descriptionEn = "Crisp symmetry, leading lines, bold contrast for architecture, posters & street."
+        )
+    )
 
     private const val MAX_POS_PROTOTYPES = 48
     private const val MAX_NEG_PROTOTYPES = 24
@@ -72,7 +110,11 @@ object OnDeviceMlTasteEngine {
         val favoriteGuideline: GudoGuidelineType? = null,
         val favoriteEmphasis: AiEmphasisMode? = null,
         val avgZoomBias: Float = 0f,
-        val avgEvBias: Float = 0f
+        val avgEvBias: Float = 0f,
+        val activePresetId: String = PRESET_EDITORIAL_NATURAL,
+        val activePresetLabelId: String = "Editorial Natural",
+        val activePresetLabelEn: String = "Editorial Natural",
+        val seededPresetScenes: Int = 0
     )
 
     private val _snapshot = MutableStateFlow(MlBrainSnapshot())
@@ -80,6 +122,8 @@ object OnDeviceMlTasteEngine {
 
     @Volatile private var loaded = false
     @Volatile private var enabledFlag = true
+    @Volatile private var activePresetId: String = PRESET_EDITORIAL_NATURAL
+    private var seededPresetScenesCount = 0
     private var totalSamples = 0
     private var manualCorrections = 0
     private val sceneMap = LinkedHashMap<String, SceneWeights>()
@@ -117,6 +161,32 @@ object OnDeviceMlTasteEngine {
     @Synchronized
     fun refreshSnapshot(context: Context) {
         ensureLoaded(context)
+        emitSnapshotLocked()
+    }
+
+    /**
+     * v8.7.1: Switches the Pre-Seeded Initial Style Bank preset (Editorial Natural / Golden Cinematic / Street & Architecture).
+     * Refreshes baseline scene priors & aesthetic weights without erasing the user's real DINOv2 prototypes or captured samples.
+     */
+    @Synchronized
+    fun selectInitialPreset(context: Context, presetId: String) {
+        ensureLoaded(context)
+        val validId = availablePresets.firstOrNull { it.id == presetId }?.id ?: PRESET_EDITORIAL_NATURAL
+        activePresetId = validId
+        val appCtx = context.applicationContext
+        runCatching {
+            appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_PRESET_ID, validId)
+                .apply()
+        }
+        seedPresetBaselineLocked(
+            context = appCtx,
+            presetId = validId,
+            overwriteExistingScenes = (totalSamples < 4),
+            applyAesWeights = (totalSamples < 6)
+        )
+        persistLocked(appCtx)
         emitSnapshotLocked()
     }
 
@@ -264,7 +334,7 @@ object OnDeviceMlTasteEngine {
     fun getLearnedRankerWeights(context: Context?): HeroSubjectRanker.LearnedRankerWeights {
         if (context == null) return HeroSubjectRanker.LearnedRankerWeights()
         ensureLoaded(context)
-        if (!enabledFlag || totalSamples < 2) return HeroSubjectRanker.LearnedRankerWeights()
+        if (!enabledFlag || (totalSamples < 2 && seededPresetScenesCount == 0)) return HeroSubjectRanker.LearnedRankerWeights()
         return HeroSubjectRanker.LearnedRankerWeights(
             wColor = learnedWColor,
             wWarm = learnedWWarm,
@@ -445,7 +515,7 @@ object OnDeviceMlTasteEngine {
     ): AiFramingResult {
         if (context == null || result.subjects.isEmpty()) return result
         ensureLoaded(context)
-        if (!enabledFlag || totalSamples < 2) return result
+        if (!enabledFlag || (totalSamples < 2 && seededPresetScenesCount == 0)) return result
 
         val sceneKey = deriveSceneKey(result.sceneCategory, result.suggestedEv, result.lightingNote, result.orientationSnapDeg)
         val sw = sceneMap[sceneKey]
@@ -516,10 +586,24 @@ object OnDeviceMlTasteEngine {
             }
         }
 
+        // 5. v8.7.1: Taste-bank LUT look recall when current result is still neutral ("normal")
+        var learnedLookId = result.recommendedLookId
+        if (learnedLookId.isBlank() || learnedLookId == "normal") {
+            if (matchedProto != null && bestSim >= 0.78f && matchedProto.lookId.isNotBlank() && matchedProto.lookId != "normal") {
+                learnedLookId = matchedProto.lookId
+            } else if (sw != null) {
+                val topLook = sw.lookWins.maxByOrNull { it.value }
+                if (topLook != null && topLook.value >= 2.0f && topLook.key.isNotBlank() && topLook.key != "normal") {
+                    learnedLookId = topLook.key
+                }
+            }
+        }
+
         return result.copy(
             subjects = updatedSubjects,
             suggestedEv = adjustedEv,
-            guidelineType = learnedGuideline
+            guidelineType = learnedGuideline,
+            recommendedLookId = learnedLookId
         )
     }
 
@@ -530,7 +614,7 @@ object OnDeviceMlTasteEngine {
     fun buildMlPromptHint(context: Context?, sceneKey: String? = null): String {
         if (context == null) return ""
         ensureLoaded(context)
-        if (!enabledFlag || totalSamples < 2) return ""
+        if (!enabledFlag || (totalSamples < 2 && seededPresetScenesCount == 0)) return ""
 
         val snap = computeSnapshotLocked()
         val parts = ArrayList<String>(4)
@@ -563,8 +647,9 @@ object OnDeviceMlTasteEngine {
         if (abs(learnedElectronicsBias) >= 0.06f) {
             parts.add(if (learnedElectronicsBias > 0f) "likes_styled_electronics" else "avoids_plain_electronics")
         }
+        parts.add(0, "preset=${activePresetId}")
         if (parts.isEmpty()) return ""
-        return "ON_DEVICE_ML_TASTE(L${snap.level},n=$totalSamples,dino=${posPrototypes.size}): ${parts.joinToString(", ")}."
+        return "ON_DEVICE_ML_TASTE(L${snap.level},n=$totalSamples,dino=${posPrototypes.size},seeded=$seededPresetScenesCount): ${parts.joinToString(", ")}."
     }
 
     /**
@@ -604,9 +689,9 @@ object OnDeviceMlTasteEngine {
                     )
                 }.getOrNull()
                 val inferredLook = when {
-                    (lightProf?.warmGlowRatio ?: 0f) >= 0.22f -> "senja_i12"
-                    (lightProf?.directionalContrast ?: 0f) >= 0.55f -> "classic_film"
-                    else -> "normal"
+                    (lightProf?.warmGlowRatio ?: 0f) >= 0.22f -> "senja_iphone"
+                    (lightProf?.directionalContrast ?: 0f) >= 0.55f -> "iphone17_rich_contrast"
+                    else -> "iphone17_neutral_clean"
                 }
                 val inferredEv = when {
                     (lightProf?.highlightSparkle ?: 0f) >= 0.55f -> -0.3f
@@ -667,10 +752,17 @@ object OnDeviceMlTasteEngine {
         learnedWContrast = 0.18f
         learnedElectronicsBias = 0f
         learnedCafeBias = 0f
+        seededPresetScenesCount = 0
         runCatching {
             val f = File(context.applicationContext.filesDir, BRAIN_FILENAME)
             if (f.exists()) f.delete()
         }
+        seedPresetBaselineLocked(
+            context = context.applicationContext,
+            presetId = activePresetId,
+            overwriteExistingScenes = true,
+            applyAesWeights = true
+        )
         emitSnapshotLocked()
     }
 
@@ -840,7 +932,11 @@ object OnDeviceMlTasteEngine {
             favoriteGuideline = favG,
             favoriteEmphasis = favE,
             avgZoomBias = if (wSum > 0) zSum / wSum else 0f,
-            avgEvBias = if (wSum > 0) eSum / wSum else 0f
+            avgEvBias = if (wSum > 0) eSum / wSum else 0f,
+            activePresetId = activePresetId,
+            activePresetLabelId = availablePresets.firstOrNull { it.id == activePresetId }?.labelId ?: "Editorial Natural",
+            activePresetLabelEn = availablePresets.firstOrNull { it.id == activePresetId }?.labelEn ?: "Editorial Natural",
+            seededPresetScenes = seededPresetScenesCount
         )
     }
 
@@ -853,9 +949,13 @@ object OnDeviceMlTasteEngine {
         if (loaded) return
         loaded = true
         val appCtx = context.applicationContext
-        enabledFlag = runCatching {
-            appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean(KEY_ENABLED, true)
-        }.getOrDefault(true)
+        val prefs = runCatching {
+            appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        }.getOrNull()
+        enabledFlag = prefs?.getBoolean(KEY_ENABLED, true) ?: true
+        activePresetId = prefs?.getString(KEY_PRESET_ID, PRESET_EDITORIAL_NATURAL)
+            ?.takeIf { id -> availablePresets.any { it.id == id } }
+            ?: PRESET_EDITORIAL_NATURAL
 
         runCatching {
             val file = File(appCtx.filesDir, BRAIN_FILENAME)
@@ -892,16 +992,108 @@ object OnDeviceMlTasteEngine {
                 learnedElectronicsBias = aw.optDouble("elecBias", 0.0).toFloat().coerceIn(-0.22f, 0.22f)
                 learnedCafeBias = aw.optDouble("cafeBias", 0.0).toFloat().coerceIn(-0.10f, 0.18f)
             }
+            seededPresetScenesCount = root.optInt("seededPresetScenes", 0)
             readPrototypes(root.optJSONArray("posProtos"), posPrototypes, MAX_POS_PROTOTYPES)
             readPrototypes(root.optJSONArray("negProtos"), negPrototypes, MAX_NEG_PROTOTYPES)
         }
+        if (sceneMap.isEmpty()) {
+            seedPresetBaselineLocked(
+                context = appCtx,
+                presetId = activePresetId,
+                overwriteExistingScenes = false,
+                applyAesWeights = (totalSamples == 0)
+            )
+        }
         emitSnapshotLocked()
+    }
+
+    /**
+     * v8.7.1: Loads curated pro photography scene priors from assets/dinov2_style_bank_presets.json.
+     * Does NOT inject fake DINOv2 vectors into posPrototypes; real 64-dim DINOv2 prototypes are
+     * populated strictly from genuine user captures and imported reference photos.
+     */
+    private fun seedPresetBaselineLocked(
+        context: Context,
+        presetId: String,
+        overwriteExistingScenes: Boolean,
+        applyAesWeights: Boolean
+    ) {
+        runCatching {
+            val raw = context.assets.open(PRESET_ASSET).bufferedReader().use { it.readText() }
+            val root = JSONObject(raw)
+            val presetsArr = root.optJSONArray("presets") ?: return@runCatching
+            var chosen: JSONObject? = null
+            for (i in 0 until presetsArr.length()) {
+                val item = presetsArr.optJSONObject(i) ?: continue
+                if (item.optString("id") == presetId) {
+                    chosen = item
+                    break
+                }
+            }
+            if (chosen == null && presetsArr.length() > 0) {
+                chosen = presetsArr.optJSONObject(0)
+            }
+            val presetObj = chosen ?: return@runCatching
+
+            if (applyAesWeights) {
+                presetObj.optJSONObject("aesWeights")?.let { aw ->
+                    learnedWColor = aw.optDouble("wColor", 0.30).toFloat().coerceIn(0.14f, 0.50f)
+                    learnedWWarm = aw.optDouble("wWarm", 0.30).toFloat().coerceIn(0.12f, 0.48f)
+                    learnedWSparkle = aw.optDouble("wSparkle", 0.22).toFloat().coerceIn(0.08f, 0.40f)
+                    learnedWContrast = aw.optDouble("wContrast", 0.18).toFloat().coerceIn(0.08f, 0.36f)
+                    learnedElectronicsBias = aw.optDouble("elecBias", -0.05).toFloat().coerceIn(-0.22f, 0.22f)
+                    learnedCafeBias = aw.optDouble("cafeBias", 0.06).toFloat().coerceIn(-0.10f, 0.18f)
+                }
+            }
+
+            val scenesObj = presetObj.optJSONObject("scenes") ?: return@runCatching
+            var seeded = 0
+            val keys = scenesObj.keys()
+            while (keys.hasNext()) {
+                val sceneKey = keys.next()
+                val existing = sceneMap[sceneKey]
+                if (existing != null && !overwriteExistingScenes && existing.samples > 3) {
+                    continue
+                }
+                val sObj = scenesObj.optJSONObject(sceneKey) ?: continue
+                val sw = SceneWeights(
+                    samples = sObj.optInt("samples", 3).coerceIn(2, 4),
+                    zoomBias = sObj.optDouble("zoomBias", 0.0).toFloat().coerceIn(-0.85f, 1.20f),
+                    evBias = sObj.optDouble("evBias", 0.0).toFloat().coerceIn(-0.80f, 0.80f)
+                )
+                val gName = sObj.optString("guideline", GudoGuidelineType.CROSS.name)
+                if (runCatching { GudoGuidelineType.valueOf(gName) }.isSuccess) {
+                    sw.guidelineTrials[gName] = 3.0f
+                    sw.guidelineWins[gName] = 2.7f
+                }
+                val cName = sObj.optString("composition", CompositionRule.RULE_OF_THIRDS.name)
+                if (runCatching { CompositionRule.valueOf(cName) }.isSuccess) {
+                    sw.compositionTrials[cName] = 3.0f
+                    sw.compositionWins[cName] = 2.7f
+                }
+                val eName = sObj.optString("emphasis", AiEmphasisMode.AUTO.name)
+                if (runCatching { AiEmphasisMode.valueOf(eName) }.isSuccess) {
+                    sw.emphasisWins[eName] = 2.4f
+                }
+                val lookId = sObj.optString("lookId", "normal")
+                if (lookId.isNotBlank() && lookId != "normal") {
+                    sw.lookWins[lookId] = 2.4f
+                }
+                sceneMap[sceneKey] = sw
+                seeded++
+            }
+            if (seeded > 0) {
+                seededPresetScenesCount = seeded
+            }
+        }
     }
 
     private fun persistLocked(context: Context) {
         runCatching {
             val root = JSONObject().apply {
-                put("version", 760)
+                put("version", 871)
+                put("activePresetId", activePresetId)
+                put("seededPresetScenes", seededPresetScenesCount)
                 put(
                     "aesWeights",
                     JSONObject().apply {

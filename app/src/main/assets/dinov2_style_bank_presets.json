@@ -1,0 +1,327 @@
+{
+  "schemaVersion": 871,
+  "defaultPreset": "editorial_natural",
+  "presets": [
+    {
+      "id": "editorial_natural",
+      "labelId": "Editorial Natural",
+      "labelEn": "Editorial Natural",
+      "descriptionId": "Gaya DSLR & iPhone bersih, highlight aman, komposisi seimbang.",
+      "descriptionEn": "Clean DSLR & iPhone editorial taste, safe highlights, balanced framing.",
+      "aesWeights": {
+        "wColor": 0.30,
+        "wWarm": 0.30,
+        "wSparkle": 0.22,
+        "wContrast": 0.18,
+        "elecBias": -0.05,
+        "cafeBias": 0.06
+      },
+      "scenes": {
+        "person_bright_port": {
+          "samples": 3,
+          "zoomBias": 0.18,
+          "evBias": -0.20,
+          "guideline": "ONE_THIRD_VERTICAL",
+          "composition": "PORTRAIT_EYE_LINE",
+          "emphasis": "PERSON",
+          "lookId": "warm_portrait"
+        },
+        "person_indoor_port": {
+          "samples": 3,
+          "zoomBias": 0.15,
+          "evBias": 0.05,
+          "guideline": "ONE_THIRD_VERTICAL",
+          "composition": "PORTRAIT_EYE_LINE",
+          "emphasis": "PERSON",
+          "lookId": "iphone17_warm_gold"
+        },
+        "person_night_port": {
+          "samples": 3,
+          "zoomBias": 0.10,
+          "evBias": 0.10,
+          "guideline": "CENTER_VERTICAL",
+          "composition": "PORTRAIT_EYE_LINE",
+          "emphasis": "PERSON",
+          "lookId": "iphone17_neutral_clean"
+        },
+        "scene_bright_land": {
+          "samples": 3,
+          "zoomBias": 0.00,
+          "evBias": -0.25,
+          "guideline": "CROSS",
+          "composition": "HORIZON_LOW_SKY",
+          "emphasis": "BACKGROUND",
+          "lookId": "senja_iphone"
+        },
+        "scene_bright_port": {
+          "samples": 3,
+          "zoomBias": 0.05,
+          "evBias": -0.25,
+          "guideline": "CENTER_VERTICAL",
+          "composition": "SYMMETRY_LEADING",
+          "emphasis": "BACKGROUND",
+          "lookId": "iphone17_neutral_clean"
+        },
+        "scene_indoor_port": {
+          "samples": 3,
+          "zoomBias": 0.05,
+          "evBias": -0.05,
+          "guideline": "CENTER_VERTICAL",
+          "composition": "SYMMETRY_LEADING",
+          "emphasis": "AUTO",
+          "lookId": "iphone17_warm_gold"
+        },
+        "scene_night_port": {
+          "samples": 3,
+          "zoomBias": 0.05,
+          "evBias": -0.15,
+          "guideline": "RADIAL_LOWER_RIGHT",
+          "composition": "SYMMETRY_LEADING",
+          "emphasis": "BACKGROUND",
+          "lookId": "moody"
+        },
+        "object_indoor_port": {
+          "samples": 3,
+          "zoomBias": 0.18,
+          "evBias": -0.10,
+          "guideline": "CROSS",
+          "composition": "RULE_OF_THIRDS",
+          "emphasis": "AUTO",
+          "lookId": "iphone17_warm_gold"
+        },
+        "object_bright_port": {
+          "samples": 3,
+          "zoomBias": 0.16,
+          "evBias": -0.20,
+          "guideline": "CENTER_VERTICAL",
+          "composition": "CENTER_DOMINANT",
+          "emphasis": "AUTO",
+          "lookId": "iphone17_neutral_clean"
+        },
+        "object_night_port": {
+          "samples": 3,
+          "zoomBias": 0.12,
+          "evBias": -0.10,
+          "guideline": "CROSS",
+          "composition": "NEGATIVE_SPACE",
+          "emphasis": "AUTO",
+          "lookId": "iphone17_rich_contrast"
+        }
+      }
+    },
+    {
+      "id": "golden_cinematic",
+      "labelId": "Hangat Senja",
+      "labelEn": "Golden Cinematic",
+      "descriptionId": "Nuansa golden hour hangat, framing lebih rapat, proteksi langit kuat.",
+      "descriptionEn": "Warm golden-hour aesthetic, tighter compression, strong sky protection.",
+      "aesWeights": {
+        "wColor": 0.26,
+        "wWarm": 0.40,
+        "wSparkle": 0.18,
+        "wContrast": 0.16,
+        "elecBias": -0.08,
+        "cafeBias": 0.10
+      },
+      "scenes": {
+        "person_bright_port": {
+          "samples": 3,
+          "zoomBias": 0.28,
+          "evBias": -0.30,
+          "guideline": "ONE_THIRD_VERTICAL",
+          "composition": "PORTRAIT_EYE_LINE",
+          "emphasis": "PERSON",
+          "lookId": "senja_iphone"
+        },
+        "person_indoor_port": {
+          "samples": 3,
+          "zoomBias": 0.22,
+          "evBias": -0.05,
+          "guideline": "ONE_THIRD_VERTICAL",
+          "composition": "GOLDEN_RATIO",
+          "emphasis": "PERSON",
+          "lookId": "golden_200"
+        },
+        "person_night_port": {
+          "samples": 3,
+          "zoomBias": 0.16,
+          "evBias": 0.05,
+          "guideline": "CENTER_VERTICAL",
+          "composition": "PORTRAIT_EYE_LINE",
+          "emphasis": "PERSON",
+          "lookId": "warm_portrait"
+        },
+        "scene_bright_land": {
+          "samples": 3,
+          "zoomBias": 0.05,
+          "evBias": -0.35,
+          "guideline": "CROSS",
+          "composition": "HORIZON_LOW_SKY",
+          "emphasis": "BACKGROUND",
+          "lookId": "senja_iphone"
+        },
+        "scene_bright_port": {
+          "samples": 3,
+          "zoomBias": 0.10,
+          "evBias": -0.35,
+          "guideline": "ONE_THIRD_VERTICAL",
+          "composition": "HORIZON_LOW_SKY",
+          "emphasis": "BACKGROUND",
+          "lookId": "sunlit_spill"
+        },
+        "scene_indoor_port": {
+          "samples": 3,
+          "zoomBias": 0.12,
+          "evBias": -0.10,
+          "guideline": "CROSS",
+          "composition": "NATURAL_FRAME",
+          "emphasis": "AUTO",
+          "lookId": "golden_200"
+        },
+        "scene_night_port": {
+          "samples": 3,
+          "zoomBias": 0.10,
+          "evBias": -0.20,
+          "guideline": "RADIAL_LOWER_RIGHT",
+          "composition": "SILHOUETTE_BACKLIGHT",
+          "emphasis": "BACKGROUND",
+          "lookId": "moody"
+        },
+        "object_indoor_port": {
+          "samples": 3,
+          "zoomBias": 0.24,
+          "evBias": -0.15,
+          "guideline": "CROSS",
+          "composition": "GOLDEN_RATIO",
+          "emphasis": "AUTO",
+          "lookId": "golden_200"
+        },
+        "object_bright_port": {
+          "samples": 3,
+          "zoomBias": 0.22,
+          "evBias": -0.25,
+          "guideline": "ONE_THIRD_VERTICAL",
+          "composition": "RULE_OF_THIRDS",
+          "emphasis": "AUTO",
+          "lookId": "sunlit_spill"
+        },
+        "object_night_port": {
+          "samples": 3,
+          "zoomBias": 0.18,
+          "evBias": -0.15,
+          "guideline": "CROSS",
+          "composition": "NEGATIVE_SPACE",
+          "emphasis": "AUTO",
+          "lookId": "moody"
+        }
+      }
+    },
+    {
+      "id": "street_minimal",
+      "labelId": "Street & Arsitektur",
+      "labelEn": "Street & Architecture",
+      "descriptionId": "Simetri tegas, leading lines, kontras bersih untuk gedung, poster & jalanan.",
+      "descriptionEn": "Crisp symmetry, leading lines, bold contrast for architecture, posters & street.",
+      "aesWeights": {
+        "wColor": 0.28,
+        "wWarm": 0.18,
+        "wSparkle": 0.22,
+        "wContrast": 0.32,
+        "elecBias": -0.02,
+        "cafeBias": 0.04
+      },
+      "scenes": {
+        "person_bright_port": {
+          "samples": 3,
+          "zoomBias": 0.14,
+          "evBias": -0.20,
+          "guideline": "ONE_THIRD_VERTICAL",
+          "composition": "NEGATIVE_SPACE",
+          "emphasis": "AUTO",
+          "lookId": "iphone17_rich_contrast"
+        },
+        "person_indoor_port": {
+          "samples": 3,
+          "zoomBias": 0.12,
+          "evBias": -0.05,
+          "guideline": "CENTER_VERTICAL",
+          "composition": "SYMMETRY_LEADING",
+          "emphasis": "PERSON",
+          "lookId": "iphone17_neutral_clean"
+        },
+        "person_night_port": {
+          "samples": 3,
+          "zoomBias": 0.10,
+          "evBias": -0.10,
+          "guideline": "RADIAL_LOWER_RIGHT",
+          "composition": "DIAGONAL_DYNAMIC",
+          "emphasis": "PERSON",
+          "lookId": "vivid_cool_400"
+        },
+        "scene_bright_land": {
+          "samples": 3,
+          "zoomBias": 0.00,
+          "evBias": -0.25,
+          "guideline": "CENTER_VERTICAL",
+          "composition": "SYMMETRY_LEADING",
+          "emphasis": "BACKGROUND",
+          "lookId": "iphone17_rich_contrast"
+        },
+        "scene_bright_port": {
+          "samples": 3,
+          "zoomBias": 0.08,
+          "evBias": -0.25,
+          "guideline": "CENTER_VERTICAL",
+          "composition": "SYMMETRY_LEADING",
+          "emphasis": "BACKGROUND",
+          "lookId": "iphone17_rich_contrast"
+        },
+        "scene_indoor_port": {
+          "samples": 3,
+          "zoomBias": 0.06,
+          "evBias": -0.10,
+          "guideline": "CENTER_VERTICAL",
+          "composition": "SYMMETRY_LEADING",
+          "emphasis": "BACKGROUND",
+          "lookId": "iphone17_neutral_clean"
+        },
+        "scene_night_port": {
+          "samples": 3,
+          "zoomBias": 0.10,
+          "evBias": -0.20,
+          "guideline": "RADIAL_LOWER_RIGHT",
+          "composition": "SYMMETRY_LEADING",
+          "emphasis": "BACKGROUND",
+          "lookId": "vivid_cool_400"
+        },
+        "object_indoor_port": {
+          "samples": 3,
+          "zoomBias": 0.16,
+          "evBias": -0.10,
+          "guideline": "CENTER_VERTICAL",
+          "composition": "CENTER_DOMINANT",
+          "emphasis": "AUTO",
+          "lookId": "iphone17_rich_contrast"
+        },
+        "object_bright_port": {
+          "samples": 3,
+          "zoomBias": 0.16,
+          "evBias": -0.20,
+          "guideline": "CENTER_VERTICAL",
+          "composition": "SYMMETRY_LEADING",
+          "emphasis": "AUTO",
+          "lookId": "iphone17_rich_contrast"
+        },
+        "object_night_port": {
+          "samples": 3,
+          "zoomBias": 0.14,
+          "evBias": -0.15,
+          "guideline": "RADIAL_LOWER_RIGHT",
+          "composition": "NEGATIVE_SPACE",
+          "emphasis": "AUTO",
+          "lookId": "street_mono_400"
+        }
+      }
+    }
+  ]
+}

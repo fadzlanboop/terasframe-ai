@@ -4,11 +4,11 @@
 
 <div align="center">
 
-# TerasFrame AI Camera (v8.7.0)
+# TerasFrame AI Camera (v8.7.2)
 
 **Kamera AI Android 100% Offline-First dengan Full-Potential Multi-Model AI (U²-Net, DepthAnythingV2, FFNet-40S, Eye-AF + Anti-Blink, Postur & Poster Framing), Transisi Zoom Optik Halus Ala iPhone, dan Paket Restorasi Foto Flagship Lokal.**
 
-![Version 8.7.0](https://img.shields.io/badge/Version-v8.7.0-FFD60A?style=flat-square&logoColor=black)
+![Version 8.7.2](https://img.shields.io/badge/Version-v8.7.2-FFD60A?style=flat-square&logoColor=black)
 ![Android API 29+](https://img.shields.io/badge/Android-API%2029%2B-3DDC84?style=flat-square&logo=android&logoColor=white)
 ![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?style=flat-square&logo=kotlin&logoColor=white)
 ![CameraX + Camera2](https://img.shields.io/badge/Camera-CameraX%20%2B%20Camera2-4285F4?style=flat-square)
@@ -20,14 +20,14 @@
 
 ---
 
-## Fitur Utama (v8.7.0)
+## Fitur Utama (v8.7.2)
 
 ### 1. AI Frame Hunter, Postur/Pose, Poster/Mural & Eye-AF + Anti-Blink
 - **Auto-Prediksi Pemandangan & Karya Visual (Tanpa Sentuh)**: Saat kamera stabil, model visi lokal (`YOLO11m`, `DepthAnythingV2`, `EfficientNet-Lite2`, `DINOv2`, `M-LSD`, `NIMA Aesthetic/Technical`) otomatis mengenali tugu/candi/arsitektur, danau/laut/gunung/senja, bunga/daun, jembatan, potret perjalanan, hingga **poster, mural, papan nama & karya visual** (otomatis membidik lurus simetris agar teks/bingkai tidak terpotong).
 - **Eye-AF Presisi + Anti-Blink (~200 ms) + Arahan Postur (`FacePosePrecisionEngine`)**: Memanfaatkan **478 titik Face Landmarks**, **Face Blendshapes**, dan **33 titik Pose Landmarks** untuk mengunci fokus hardware langsung ke pupil mata, menunda shutter singkat (~0,2 detik) saat subjek tertangkap sedang berkedip, serta memberi arahan postur bahu/ekspresi natural.
 - **Otak VLM Multimodal Offline On-Demand (`Gemma-4-E2B`)**: Hanya aktif saat tombol **AI** ditekan agar suhu perangkat tetap dingin. Mengarahkan subjek utama, komposisi, postur/pose orang, simetri poster/mural, lensa/zoom, eksposur hardware (EV), *white balance* (Temp/Tint), filter LUT, serta opsi pindah sudut.
 - **Cinematic AI Auto-AF/AE + Anti-Slit-Glare Guard**: Memisahkan titik fokus subjek (*hero AF*) dan pengukuran cahaya (*AE*) langsung di sensor kamera dengan pelindung agar celah jendela sempit di dalam ruangan tidak menggelapkan seluruh ruangan secara keliru.
-- **Viewfinder Bersih & Dukungan Penuh 360°**: Bingkai kuning solid `#FFD60A`, *crosshair* tengah `(0.5, 0.5)`, serta rotasi penuh portrait, landscape, terbalik 180°, dan sudut miring.
+- **Viewfinder Bersih, Zoom Adaptif Jarak & Ekspansi Tracking 1:1 Lensa**: Bingkai kuning solid `#FFD60A` langsung **membesar 1:1 mengikuti zoom lensa hardware** saat terkunci (tanpa memunculkan kotak kuning baru), kalibrasi zoom jarak jauh otomatis (`2.0×–4.5×`), *crosshair* tengah `(0.5, 0.5)`, serta rotasi penuh 360°.
 
 ### 2. Transisi Lensa Halus & Konsistensi Eksposur (`0.5× ↔ 1×`)
 - **Animasi Zoom Optik Halus Ala iPhone (`0.5× ↔ 1×`)**: Jalur *logical multi-camera zoom* mulus tanpa *rebind* (`setZoomRatio`) saat didukung HAL perangkat, serta *fallback* animasi *FoV-matched live preview morph* tanpa tepi hitam pada perpindahan sensor fisik, dengan bingkai putih **ZoomBox 2×/3×** tetap tajam.
@@ -44,7 +44,7 @@ Berjalan otomatis di latar belakang pasca-jepret dengan gaya **natural & halus a
 - **`CPGA-Net` (0,1 MB · LiteRT FP16, fallback `Zero-DCE`)**: Pencerahan foto malam ~2 ms dengan warna akurat serta perlindungan *highlight roll-off*.
 
 ### 4. Machine Learning Belajar Mandiri & Warna Film 3D LUT
-- **`OnDeviceMlTasteEngine`**: Belajar langsung dari kebiasaan memotret di perangkat (`terasframe_ml_brain_v7.json`) melalui bank prototipe `DINOv2`, *contextual bandit* komposisi, dan kalibrasi preferensi cahaya/filter.
+- **`OnDeviceMlTasteEngine` + Preset Awal Bank Gaya DINOv2 (`dinov2_style_bank_presets.json`)**: Langsung siap pakai sejak jepretan pertama dengan 3 profil gaya terkurasi (**Editorial Natural**, **Hangat Senja**, **Street & Arsitektur** × 10 klaster adegan pro), lalu otomatis beradaptasi lewat sidik visual `DINOv2` asli dari jepretanmu atau impor foto referensi galeri.
 - **3D LUT `.cube` Real-Time**: Termasuk `golden_200`, `warm_portrait`, `senja_iphone`, `muted_meadow`, `sunlit_spill`, `moody`, `vivid_cool_400`, `street_mono_400`, `monochrome_400`, `iphone17_neutral_clean`, `iphone17_warm_gold`, `iphone17_rich_contrast`, serta impor `.cube` kustom.
 - **Kontrol Pro Lengkap**: **RAW (DNG)**, slider tap-to-meter EV, *white balance*, multi-lensa (`0.5×`, `1×`, Tele), *double exposure*, auto-shutter gestur tangan, dan galeri dalam aplikasi.
 

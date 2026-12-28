@@ -3359,8 +3359,8 @@ fun CameraActiveScreen(
                     if (kotlin.math.abs(targetZ - startZ) < 0.01f) return@collectLatest
                     val isInitialLockIn = startZ <= 1.02f && targetZ > 1.05f
                     if (isInitialLockIn) {
-                        // Brief 420ms lock-chime hold before silky 60Hz exponential zoom-in to distant subject
-                        kotlinx.coroutines.delay(420L)
+                        // v8.7.2: Crisp 140ms lock-chime beat before 1:1 lens-coupled tracking box expansion
+                        kotlinx.coroutines.delay(140L)
                     }
                     // v8.1.0 Silky 60Hz Exponential Zoom with Camera2 HAL IPC pacing (zero Exynos Binder queue stutter!)
                     val durationNs = if (isInitialLockIn) 560_000_000L else 340_000_000L
@@ -4451,7 +4451,8 @@ fun CameraActiveScreen(
                         trackedHeight = lensEnhancedManual.activeAngle.box.height
                     )
                 }
-            }
+            },
+            liveHwZoomProvider = { currentHwZoomRef.floatValue }
         )
 
         // Floating Ghost opacity + silhouette cutout bar
