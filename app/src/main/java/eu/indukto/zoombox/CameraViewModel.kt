@@ -2294,6 +2294,27 @@ class CameraViewModel @JvmOverloads constructor(
                 } catch (_: Throwable) { null }
             } else null
 
+            // v8.7.0 Natural DSLR/iPhone Multi-Model Scene Master:
+            // U2-Net Subject Pop-Out + DepthAnythingV2 Natural Depth Bokeh + FFNet-40S Smart Zone Grading
+            val sceneMasterResult = try {
+                eu.indukto.zoombox.color.SemanticSceneMasterEngine.enhanceNaturalScene(
+                    context = context,
+                    bitmap = finalBitmap,
+                    skinMask = sharedSkinMask?.skinWeights,
+                    skinMaskSize = sharedSkinMask?.width ?: 256
+                )
+            } catch (e: OutOfMemoryError) {
+                Log.w("CameraViewModel", "SemanticSceneMaster skipped due to low memory", e)
+                finalBitmap
+            } catch (e: Exception) {
+                Log.w("CameraViewModel", "SemanticSceneMaster failed; keeping original", e)
+                finalBitmap
+            }
+            if (sceneMasterResult !== finalBitmap) {
+                finalBitmap.recycle()
+                finalBitmap = sceneMasterResult
+            }
+
             if (lookId == "normal" && sharedSkinMask != null) {
                 val skinResult = try {
                     eu.indukto.zoombox.color.SemanticPortraitRefiner.refinePortraitSkinToneInPlace(

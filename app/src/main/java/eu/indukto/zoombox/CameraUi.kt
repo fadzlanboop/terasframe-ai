@@ -5441,7 +5441,14 @@ fun CameraActiveScreen(
                         .clickable(enabled = !isProcessingPhoto && timerCountdown < 0 && !screenFlashActive) {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             if (selfTimerMode == 0) {
-                                requestCapture()
+                                if (eu.indukto.zoombox.ai.FacePosePrecisionEngine.isRecentBlinkActive()) {
+                                    coroutineScope.launch {
+                                        kotlinx.coroutines.delay(200L)
+                                        requestCapture()
+                                    }
+                                } else {
+                                    requestCapture()
+                                }
                             } else {
                                 coroutineScope.launch {
                                     try {

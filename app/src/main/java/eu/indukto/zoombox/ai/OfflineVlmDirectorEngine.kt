@@ -377,7 +377,7 @@ object OfflineVlmDirectorEngine {
             // combining foreground framing + hero background and controlling AF focus, hardware EV, mood, WB, zoom, & LUT!
             val prompt = if (isIndonesian) {
                 "Kamu pemburu bingkai & fotografer wisata/alam/arsitektur pro.$hintClause$sensorClause " +
-                    "Kenali bintang utama paling estetik (tugu/candi/ukiran/bangunan/jembatan/bunga/daun/danau/laut/rawa/gunung/senja/orang/interior). " +
+                    "Kenali bintang utama paling estetik (tugu/candi/ukiran/bangunan/jembatan/poster/mural/papan/karya seni/bunga/daun/danau/laut/rawa/gunung/senja/orang/interior). Jika ada orang, beri arahan postur/pose & fokus mata; jika poster/mural/papan, sejajarkan lurus simetris agar teks tidak terpotong. " +
                     "PENTING: Jangan selalu incar jendela/luar jika celahnya sempit atau pemandangannya biasa saja — jika objek/suasana dalam lebih bagus pilih MOOD=SHADOW_LIFT/BRIGHT_CLEAN & FOCUS ke dalam; pilih HIGHLIGHT_MOODY hanya jika area luar benar-benar estetik & luas. Balas TEPAT 1 baris: " +
                     "HERO=<nama objek 1-3 kata>|" +
                     "RULE=<THIRD_LEFT|THIRD_RIGHT|CENTER|SKY_2_3|LAND_2_3|UPPER_THIRD|DIAGONAL|SYMMETRY|FRAME_IN_FRAME|SILHOUETTE|LOW_ANGLE>|" +
@@ -387,7 +387,7 @@ object OfflineVlmDirectorEngine {
                     "TIP=<arahan komposisi, fokus & cahaya maks 14 kata>"
             } else {
                 "You are a pro travel, nature & architecture frame hunter.$hintClause$sensorClause " +
-                    "Identify the most aesthetic hero (monument/carving/building/bridge/flower/leaves/lake/sea/swamp/mountain/sunset/person/interior). " +
+                    "Identify the most aesthetic hero (monument/carving/building/bridge/poster/mural/signage/artwork/flower/leaves/lake/sea/swamp/mountain/sunset/person/interior). For people, coach posture/pose & eye focus; for posters/murals/signs, frame straight & symmetric without cutting text. " +
                     "IMPORTANT: Never blindly target narrow/ordinary window slits — compare indoor vs outdoor beauty first; if indoor subject is better choose MOOD=SHADOW_LIFT/BRIGHT_CLEAN & FOCUS indoors; use HIGHLIGHT_MOODY only when the outdoor view is genuinely wide & scenic. Reply with EXACTLY 1 line: " +
                     "HERO=<1-3 word hero>|" +
                     "RULE=<THIRD_LEFT|THIRD_RIGHT|CENTER|SKY_2_3|LAND_2_3|UPPER_THIRD|DIAGONAL|SYMMETRY|FRAME_IN_FRAME|SILHOUETTE|LOW_ANGLE>|" +

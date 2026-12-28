@@ -29,10 +29,10 @@ object SkySceneSegmenter {
     private const val OUT_W = 256
     private const val NUM_CLASSES = 19
 
-    private const val CLS_BUILDING = 2
-    private const val CLS_VEGETATION = 8
-    private const val CLS_SKY = 10
-    private const val CLS_PERSON = 11
+    const val CLS_BUILDING = 2
+    const val CLS_VEGETATION = 8
+    const val CLS_SKY = 10
+    const val CLS_PERSON = 11
 
     data class SceneSegmentation(
         val skyRatio: Float,
@@ -169,6 +169,71 @@ object SkySceneSegmenter {
             null
         } finally {
             if (scaled !== bitmap && !scaled.isRecycled) runCatching { scaled.recycle() }
+        }
+    }
+
+    data class ZoneMask(
+        val width: Int,
+        val height: Int,
+        val classIds: ByteArray
+    )
+
+    /**
+     * v8.7.0 Extracts a compact 64x128 Cityscapes class mask using FFNet-40S
+     * for post-capture Smart Zone Grading (sky, vegetation, architecture; skin protected).
+     */
+    @Synchronized
+    fun extractZoneMask(context: Context?, bitmap: Bitmap): ZoneMask? {
+        if (context == null || bitmap.isRecycled) return null
+        val interp = ensureInitialized(context) ?: return null
+        val scaled = runCatching { Bitmap.createScaledBitmap(bitmap, IN_W, IN_H, true) }.getOrNull()
+            ?: return null
+        return try {
+            val inBuf = ByteBuffer.allocateDirect(1 * IN_H * IN_W * 3).order(ByteOrder.nativeOrder())
+            val rowPx = IntArray(IN_W)
+            for (y in 0 until IN_H) {
+                scaled.getPixels(rowPx, 0, IN_W, 0, y, IN_W, 1)
+                for (x in 0 until IN_W) {
+                    val c = rowPx[x]
+                    inBuf.put(((c ushr 16) and 0xFF).toByte())
+                    inBuf.put(((c ushr 8) and 0xFF).toByte())
+                    inBuf.put((c and 0xFF).toByte())
+                }
+            }
+            inBuf.rewind()
+            val outBuf = ByteBuffer.allocateDirect(1 * OUT_H * OUT_W * NUM_CLASSES).order(ByteOrder.nativeOrder())
+            interp.run(inBuf, outBuf)
+            outBuf.rewind()
+            val raw = ByteArray(OUT_H * OUT_W * NUM_CLASSES)
+            outBuf.get(raw)
+            val mw = OUT_W / 2
+            val mh = OUT_H / 2
+            val clsIds = ByteArray(mw * mh)
+            var outIdx = 0
+            var y = 0
+            while (y < OUT_H && outIdx < clsIds.size) {
+                var x = 0
+                while (x < OUT_W && outIdx < clsIds.size) {
+                    val base = (y * OUT_W + x) * NUM_CLASSES
+                    var bestCls = 0
+                    var bestVal = -1
+                    for (c in 0 until NUM_CLASSES) {
+                        val v = raw[base + c].toInt() and 0xFF
+                        if (v > bestVal) {
+                            bestVal = v
+                            bestCls = c
+                        }
+                    }
+                    clsIds[outIdx++] = bestCls.toByte()
+                    x += 2
+                }
+                y += 2
+            }
+            ZoneMask(mw, mh, clsIds)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            if (scaled !== bitmap && !scaled.isRecycled) scaled.recycle()
         }
     }
 }

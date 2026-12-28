@@ -114,8 +114,9 @@ object VisionAdvisorClient {
         val chosenTemp = advice.suggestedTemp?.coerceIn(-0.65f, 0.65f) ?: base.suggestedTemp
         val chosenTint = advice.suggestedTint?.coerceIn(-0.30f, 0.30f) ?: base.suggestedTint
         val chosenMood = advice.exposureMood?.takeIf { it.isNotBlank() } ?: base.exposureMood
-        val chosenFocusX = advice.heroFocusX ?: base.heroFocusX
-        val chosenFocusY = advice.heroFocusY ?: base.heroFocusY
+        val freshEye = FacePosePrecisionEngine.getRecentEyeFocus()
+        val chosenFocusX = freshEye?.first ?: advice.heroFocusX ?: base.heroFocusX
+        val chosenFocusY = freshEye?.second ?: advice.heroFocusY ?: base.heroFocusY
         val updatedSubjects = if (!preserveBoxPosition && base.subjects.isNotEmpty()) {
             val sIdx = base.selectedSubjectIndex.coerceIn(0, base.subjects.lastIndex)
             base.subjects.mapIndexed { idx, subj ->

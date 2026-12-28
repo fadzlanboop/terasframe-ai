@@ -239,6 +239,17 @@ object OfflineVisionSemanticClassifier {
                     preferredLookId = "muted_meadow",
                     preferredLookName = "Muted Meadow"
                 )
+            listOf("poster", "billboard", "street sign", "sign", "menu", "book jacket", "comic book", "mural", "painting", "picture frame", "scoreboard", "banner", "cinema", "theater", "bookshop", "library", "mosaic", "stained glass", "brass", "plaque", "web site").any { it in joined } ->
+                ScenicDomainProfile(
+                    heroLabelId = "Poster & Karya Visual",
+                    heroLabelEn = "Poster & Artwork",
+                    category = SceneCategory.OBJECT,
+                    exposureMood = "BRIGHT_CLEAN",
+                    suggestedTemp = 0.04f,
+                    suggestedTint = 0.0f,
+                    preferredLookId = "iphone17_neutral_clean",
+                    preferredLookName = "iPhone 17 Clean"
+                )
             else -> null
         }
     }

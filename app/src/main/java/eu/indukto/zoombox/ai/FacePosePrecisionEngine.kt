@@ -68,7 +68,10 @@ object FacePosePrecisionEngine {
         val visibleJointYs: List<Float>,
         val posePresence: Float,
         val smileScore: Float = 0f,
-        val blendshapeBlinkScore: Float = 0f
+        val blendshapeBlinkScore: Float = 0f,
+        val shoulderTiltDeg: Float = 0f,
+        val postureTipId: String? = null,
+        val postureTipEn: String? = null
     )
 
     @Volatile private var faceInterpreter: Interpreter? = null
@@ -313,6 +316,7 @@ object FacePosePrecisionEngine {
             }
 
             var hasPose = false
+            var shoulderTiltDeg = 0f
             var posePresence = 0f
             val jointYs = ArrayList<Float>(CRITICAL_JOINT_INDICES.size)
             ensurePose(context)?.let { poseInterp ->
@@ -340,6 +344,17 @@ object FacePosePrecisionEngine {
                                 jointYs.add(globalY)
                             }
                         }
+                        val lsBase = 11 * 5
+                        val rsBase = 12 * 5
+                        val lsVis = if (data[lsBase + 3] in 0f..1f) data[lsBase + 3] else (1f / (1f + exp(-data[lsBase + 3])))
+                        val rsVis = if (data[rsBase + 3] in 0f..1f) data[rsBase + 3] else (1f / (1f + exp(-data[rsBase + 3])))
+                        if (lsVis >= 0.45f && rsVis >= 0.45f) {
+                            val dx = (data[rsBase] - data[lsBase])
+                            val dy = (data[rsBase + 1] - data[lsBase + 1])
+                            if (kotlin.math.abs(dx) > 4f) {
+                                shoulderTiltDeg = Math.toDegrees(kotlin.math.atan2(dy.toDouble(), dx.toDouble())).toFloat()
+                            }
+                        }
                         hasPose = true
                     }
                 }
@@ -349,6 +364,13 @@ object FacePosePrecisionEngine {
             if (!hasFace && !hasPose) {
                 cachedResult = null
                 return null
+            }
+            val (tipId, tipEn) = when {
+                isBlinking -> "Tunggu sejenak — subjek sedang berkedip" to "Hold a beat — subject is blinking"
+                kotlin.math.abs(shoulderTiltDeg) >= 11f -> "Rilekskan & sejajarkan bahu agar postur lebih proporsional" to "Level shoulders slightly for balanced posture"
+                hasFace && smileScore < 0.14f && hasPose -> "Arahkan dagu sedikit maju & ekspresi rileks" to "Extend chin gently & keep expression relaxed"
+                hasFace && smileScore >= 0.45f -> "Ekspresi natural bagus — kunci fokus mata & jepret" to "Great natural smile — eye focus locked"
+                else -> null to null
             }
             val res = PortraitPrecisionResult(
                 hasFace = hasFace,
@@ -360,7 +382,10 @@ object FacePosePrecisionEngine {
                 visibleJointYs = jointYs,
                 posePresence = posePresence,
                 smileScore = smileScore,
-                blendshapeBlinkScore = bsBlinkScore
+                blendshapeBlinkScore = bsBlinkScore,
+                shoulderTiltDeg = shoulderTiltDeg,
+                postureTipId = tipId,
+                postureTipEn = tipEn
             )
             cachedResult = res
             res
@@ -409,5 +434,26 @@ object FacePosePrecisionEngine {
             right = right,
             bottom = bottom.coerceIn(top + 0.05f, 1f)
         )
+    }
+
+    /** v8.7.0 Returns true if a tracked face was detected blinking within [maxAgeMs]. */
+    fun isRecentBlinkActive(maxAgeMs: Long = 750L): Boolean {
+        val r = cachedResult ?: return false
+        if (!r.hasFace || !r.isBlinking) return false
+        return (System.currentTimeMillis() - lastRunMs) <= maxAgeMs
+    }
+
+    /** v8.7.0 Returns fresh Eye-AF pupil coordinates (x, y) if a face was tracked within [maxAgeMs]. */
+    fun getRecentEyeFocus(maxAgeMs: Long = 2800L): Pair<Float, Float>? {
+        val r = cachedResult ?: return null
+        if (!r.hasFace) return null
+        if ((System.currentTimeMillis() - lastRunMs) > maxAgeMs) return null
+        return r.eyeCenterX.coerceIn(0.15f, 0.85f) to r.eyeCenterY.coerceIn(0.15f, 0.85f)
+    }
+
+    /** v8.7.0 Returns the freshest portrait precision result if within [maxAgeMs]. */
+    fun getFreshResult(maxAgeMs: Long = 2800L): PortraitPrecisionResult? {
+        val r = cachedResult ?: return null
+        return if ((System.currentTimeMillis() - lastRunMs) <= maxAgeMs) r else null
     }
 }

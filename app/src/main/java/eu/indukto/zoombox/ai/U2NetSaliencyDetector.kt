@@ -278,4 +278,77 @@ object U2NetSaliencyDetector {
             if (scaled !== bitmap) runCatching { scaled.recycle() }
         }
     }
+
+    /**
+     * v8.7.0 Extracts a normalized [0..1] saliency grid (gridSize x gridSize) using the
+     * already-loaded U2-Net FP16 model for natural post-capture Subject Pop-Out.
+     */
+    @Synchronized
+    fun extractSaliencyGrid(context: Context?, bitmap: Bitmap, gridSize: Int = 64): FloatArray? {
+        if (context == null || bitmap.isRecycled) return null
+        val interp = ensureInitialized(context) ?: return null
+        val inBuf = inputBuffer ?: return null
+        val outMap = outputBuffers ?: return null
+        val px = argbPixels ?: return null
+        val scaled = runCatching { Bitmap.createScaledBitmap(bitmap, INPUT_SIZE, INPUT_SIZE, true) }.getOrNull()
+            ?: return null
+        return try {
+            scaled.getPixels(px, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
+            var maxVal = 1f
+            for (c in px) {
+                val r = Color.red(c).toFloat()
+                val g = Color.green(c).toFloat()
+                val b = Color.blue(c).toFloat()
+                if (r > maxVal) maxVal = r
+                if (g > maxVal) maxVal = g
+                if (b > maxVal) maxVal = b
+            }
+            inBuf.rewind()
+            if (isInputNchw) {
+                for (c in px) inBuf.putFloat(((Color.red(c) / maxVal) - 0.485f) / 0.229f)
+                for (c in px) inBuf.putFloat(((Color.green(c) / maxVal) - 0.456f) / 0.224f)
+                for (c in px) inBuf.putFloat(((Color.blue(c) / maxVal) - 0.406f) / 0.225f)
+            } else {
+                for (c in px) {
+                    inBuf.putFloat(((Color.red(c) / maxVal) - 0.485f) / 0.229f)
+                    inBuf.putFloat(((Color.green(c) / maxVal) - 0.456f) / 0.224f)
+                    inBuf.putFloat(((Color.blue(c) / maxVal) - 0.406f) / 0.225f)
+                }
+            }
+            inBuf.rewind()
+            for (buf in outMap.values) buf.rewind()
+            val outputs = HashMap<Int, Any>(outMap.size)
+            for ((k, v) in outMap) outputs[k] = v
+            interp.runForMultipleInputsOutputs(arrayOf(inBuf), outputs)
+            val fused = outMap[fusedOutputIdx] ?: return null
+            fused.rewind()
+            val total = INPUT_SIZE * INPUT_SIZE
+            val mask = FloatArray(total)
+            var mMin = Float.MAX_VALUE
+            var mMax = -Float.MAX_VALUE
+            for (i in 0 until total) {
+                val v = fused.float
+                mask[i] = v
+                if (v < mMin) mMin = v
+                if (v > mMax) mMax = v
+            }
+            val span = mMax - mMin
+            if (span < 0.20f) return null
+            val gSize = gridSize.coerceIn(16, 80)
+            val outGrid = FloatArray(gSize * gSize)
+            for (gy in 0 until gSize) {
+                val sy = ((gy + 0.5f) * INPUT_SIZE / gSize).toInt().coerceIn(0, INPUT_SIZE - 1)
+                val rowOff = sy * INPUT_SIZE
+                for (gx in 0 until gSize) {
+                    val sx = ((gx + 0.5f) * INPUT_SIZE / gSize).toInt().coerceIn(0, INPUT_SIZE - 1)
+                    outGrid[gy * gSize + gx] = ((mask[rowOff + sx] - mMin) / span).coerceIn(0f, 1f)
+                }
+            }
+            outGrid
+        } catch (_: Throwable) {
+            null
+        } finally {
+            if (scaled !== bitmap && !scaled.isRecycled) scaled.recycle()
+        }
+    }
 }
