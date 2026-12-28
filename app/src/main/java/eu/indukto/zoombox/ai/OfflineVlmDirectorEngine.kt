@@ -58,7 +58,14 @@ object OfflineVlmDirectorEngine {
     }
 
     data class VlmDirectorAdvice(
-        val coachingLine: String
+        val coachingLine: String,
+        val compositionRule: CompositionRule? = null,
+        val targetX: Float? = null,
+        val targetY: Float? = null,
+        val recommendedZoom: Float? = null,
+        val suggestedEv: Float? = null,
+        val recommendedLookId: String? = null,
+        val recommendedLookName: String? = null
     )
 
     private val downloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -356,12 +363,21 @@ object OfflineVlmDirectorEngine {
             scaled.compress(Bitmap.CompressFormat.JPEG, 84, baos)
             val jpegBytes = baos.toByteArray()
 
-            val hintClause = if (!subjectHint.isNullOrBlank()) " Subjek utama: $subjectHint." else ""
-            val sensorClause = if (!telemetryHint.isNullOrBlank()) " Data sensor: $telemetryHint." else ""
+            val hintClause = if (!subjectHint.isNullOrBlank()) " Subjek: $subjectHint." else ""
+            val sensorClause = if (!telemetryHint.isNullOrBlank()) " Sensor: $telemetryHint." else ""
+            // v8.5.8 Full Photography Director Prompt:
+            // Gemma-4-E2B actively decides composition rule, angle placement, zoom, EV lighting,
+            // film LUT look, AND natural coaching tip in 1 compact fast-to-decode line!
             val prompt = if (isIndonesian) {
-                "Kamu sutradara fotografi pro.$hintClause$sensorClause Berdasarkan foto dan data sensor, tulis 1 kalimat singkat arahan posisi kamera, pencahayaan, dan estetika (maks 16 kata, bahasa Indonesia natural, tanpa tanda kutip)."
+                "Kamu sutradara fotografi pro.$hintClause$sensorClause Analisis foto ini lalu balas TEPAT 1 baris format: " +
+                    "RULE=<THIRD_LEFT|THIRD_RIGHT|CENTER|SKY_2_3|UPPER_THIRD|DIAGONAL>|ZOOM=<1.3-3.0>|EV=<-0.7..0.7>|" +
+                    "LOOK=<golden_200|warm_portrait|senja_iphone|muted_meadow|sunlit_spill|moody|vivid_cool_400|street_mono_400|iphone17_neutral_clean|normal>|" +
+                    "TIP=<arahan posisi kamera & cahaya maks 14 kata bahasa Indonesia natural>"
             } else {
-                "You are a pro photography director.$hintClause$sensorClause Using the photo and sensor telemetry, write 1 crisp framing & lighting instruction (max 16 words, no quotes)."
+                "You are a pro photography director.$hintClause$sensorClause Analyze this photo and reply with EXACTLY 1 line: " +
+                    "RULE=<THIRD_LEFT|THIRD_RIGHT|CENTER|SKY_2_3|UPPER_THIRD|DIAGONAL>|ZOOM=<1.3-3.0>|EV=<-0.7..0.7>|" +
+                    "LOOK=<golden_200|warm_portrait|senja_iphone|muted_meadow|sunlit_spill|moody|vivid_cool_400|street_mono_400|iphone17_neutral_clean|normal>|" +
+                    "TIP=<concise framing & lighting tip max 14 words>"
             }
 
             val rawReply = activeEngine.createConversation().use { conv ->
@@ -378,17 +394,79 @@ object OfflineVlmDirectorEngine {
 
             val cleaned = rawReply
                 .replace(Regex("""<\|[^|>]+\|>"""), "")
+                .replace("*", "")
+                .replace("`", "")
                 .replace(Regex("""\s+"""), " ")
                 .trim()
-                .take(150)
 
-            if (cleaned.length < 6) null else VlmDirectorAdvice(coachingLine = cleaned)
+            if (cleaned.length < 6) null else parseStructuredDirectorReply(cleaned)
         } catch (_: Throwable) {
             null
         } finally {
             if (scaled !== bitmap && !scaled.isRecycled) runCatching { scaled.recycle() }
             scheduleIdleUnload(context)
         }
+    }
+
+    private val validLooks: Map<String, String> = mapOf(
+        "golden_200" to "Golden 200",
+        "warm_portrait" to "Warm Portrait",
+        "senja_iphone" to "Senja i12",
+        "muted_meadow" to "Muted Meadow",
+        "sunlit_spill" to "Sunlit Spill",
+        "moody" to "Moody",
+        "vivid_cool_400" to "Vivid Cool 400",
+        "street_mono_400" to "Street Mono 400",
+        "monochrome_400" to "Monochrome 400",
+        "iphone17_neutral_clean" to "iPhone 17 Clean",
+        "iphone17_warm_gold" to "iPhone 17 Gold",
+        "iphone17_rich_contrast" to "iPhone 17 Contrast",
+        "normal" to "Standard"
+    )
+
+    private fun parseStructuredDirectorReply(cleaned: String): VlmDirectorAdvice {
+        val ruleToken = Regex("""RULE\s*=\s*([A-Z0-9_]+)""", RegexOption.IGNORE_CASE)
+            .find(cleaned)?.groupValues?.getOrNull(1)?.uppercase()
+        val (rule, tx, ty) = when (ruleToken) {
+            "THIRD_LEFT", "LEFT_THIRD" -> Triple(CompositionRule.RULE_OF_THIRDS, 0.34f, 0.46f)
+            "THIRD_RIGHT", "RIGHT_THIRD" -> Triple(CompositionRule.RULE_OF_THIRDS, 0.66f, 0.46f)
+            "CENTER", "CENTER_DOMINANT" -> Triple(CompositionRule.CENTER_DOMINANT, 0.50f, 0.50f)
+            "SKY_2_3", "HORIZON_LOW_SKY", "LOW_HORIZON" -> Triple(CompositionRule.HORIZON_LOW_SKY, 0.50f, 0.62f)
+            "UPPER_THIRD", "PORTRAIT_EYE_LINE", "EYE_LINE" -> Triple(CompositionRule.PORTRAIT_EYE_LINE, 0.50f, 0.40f)
+            "DIAGONAL", "DIAGONAL_DYNAMIC" -> Triple(CompositionRule.DIAGONAL_DYNAMIC, 0.40f, 0.48f)
+            else -> Triple(null, null, null)
+        }
+        val zoomVal = Regex("""ZOOM\s*=\s*([0-9]+(?:\.[0-9]+)?)""", RegexOption.IGNORE_CASE)
+            .find(cleaned)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.coerceIn(1.25f, 3.5f)
+        val evVal = Regex("""EV\s*=\s*([+-]?[0-9]+(?:\.[0-9]+)?)""", RegexOption.IGNORE_CASE)
+            .find(cleaned)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.coerceIn(-0.7f, 0.7f)
+        val lookRaw = Regex("""LOOK\s*=\s*([a-z0-9_]+)""", RegexOption.IGNORE_CASE)
+            .find(cleaned)?.groupValues?.getOrNull(1)?.lowercase()
+        val lookId = lookRaw?.takeIf { validLooks.containsKey(it) }
+        val lookName = lookId?.let { validLooks[it] }
+
+        val tipExtracted = Regex("""TIP\s*=\s*(.+)$""", RegexOption.IGNORE_CASE)
+            .find(cleaned)?.groupValues?.getOrNull(1)
+            ?.trim()?.trim('"', ' ')
+            ?.take(150)
+        val finalTip = if (!tipExtracted.isNullOrBlank() && tipExtracted.length >= 5) {
+            tipExtracted
+        } else {
+            cleaned.replace(Regex("""(RULE|ZOOM|EV|LOOK)\s*=\s*[^|\s]+\s*\|?""", RegexOption.IGNORE_CASE), "")
+                .trim('|', ' ', '"')
+                .take(150)
+                .ifBlank { cleaned.take(150) }
+        }
+        return VlmDirectorAdvice(
+            coachingLine = finalTip,
+            compositionRule = rule,
+            targetX = tx,
+            targetY = ty,
+            recommendedZoom = zoomVal,
+            suggestedEv = evVal,
+            recommendedLookId = lookId,
+            recommendedLookName = lookName
+        )
     }
 
     /** v8.1.0 Releases 1.5-2.4 GB VLM RAM automatically after 45s idle (or 10s when phone is warm/hot). */

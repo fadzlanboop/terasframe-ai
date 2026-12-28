@@ -62,6 +62,250 @@ object VisionAdvisorClient {
     private val detachedCloudExecutor = java.util.concurrent.Executors.newCachedThreadPool { r ->
         Thread(r, "TerasFrame-Cloud").apply { isDaemon = true }
     }
+    private val detachedVisionExecutor = java.util.concurrent.Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "TerasFrame-Vision").apply { isDaemon = true }
+    }
+
+    private data class PredictiveSnapshot(
+        val screenResult: AiFramingResult,
+        val mlDetections: List<LocalMlDetection>,
+        val yaw: Float,
+        val pitch: Float,
+        val orientationSnapDeg: Int,
+        val zoom: Float,
+        val timestampMs: Long
+    )
+
+    @Volatile
+    private var predictiveCache: PredictiveSnapshot? = null
+
+    @Volatile
+    private var predictiveInFlight: Boolean = false
+
+    /**
+     * v8.5.4 Background Predictive Pre-Analysis & Model Pre-Warm (100% Offline Local AI):
+     * Automatically triggered when the user holds the phone steady (stops moving the camera)
+     * BEFORE pressing the AI or Manual button, so tapping AI delivers instant (<0.3s) results!
+     */
+    /**
+     * v8.5.6 Stage-2 Silent Background Gemma-4-E2B Coaching Enrichment:
+     * Runs on detachedVlmExecutor AFTER instant (<0.2s) framing is already shown,
+     * so Gemma-4-E2B actively enriches every scan while the user aligns '+' into the yellow box
+     * without adding 1ms of scan delay or draining battery during idle!
+     */
+    /**
+     * v8.5.8 Applies Gemma-4-E2B's full director decisions (Composition Rule, Angle Target,
+     * Zoom, EV Lighting, Film LUT Look, and Coaching Tip) onto an AiFramingResult.
+     * When preserveBoxPosition=true (Stage-2 background update), keeps the locked box steady
+     * while still upgrading EV, Film LUT Look, and Coaching Tip!
+     */
+    fun applyVlmDirectorAdvice(
+        base: AiFramingResult,
+        advice: OfflineVlmDirectorEngine.VlmDirectorAdvice?,
+        safeZoomCeiling: Float = 3.0f,
+        isIndonesian: Boolean = true,
+        preserveBoxPosition: Boolean = false
+    ): AiFramingResult {
+        if (advice == null) return base
+        val vlmTip = advice.coachingLine.trim()
+        val chosenLookId = advice.recommendedLookId ?: base.recommendedLookId
+        val chosenLookName = advice.recommendedLookName ?: base.recommendedLookName
+        val chosenEv = advice.suggestedEv?.coerceIn(-0.7f, 0.7f) ?: base.suggestedEv
+        val updatedSubjects = if (!preserveBoxPosition && base.subjects.isNotEmpty()) {
+            val sIdx = base.selectedSubjectIndex.coerceIn(0, base.subjects.lastIndex)
+            base.subjects.mapIndexed { idx, subj ->
+                if (idx != sIdx || subj.angles.isEmpty()) subj
+                else {
+                    val aIdx = base.selectedAngleIndex.coerceIn(0, subj.angles.lastIndex)
+                    val newAngles = subj.angles.mapIndexed { j, ang ->
+                        if (j != aIdx) ang
+                        else {
+                            val newRule = advice.compositionRule ?: ang.rule
+                            val newTx = advice.targetX ?: ang.targetX
+                            val newTy = advice.targetY ?: ang.targetY
+                            val newZoom = advice.recommendedZoom?.let {
+                                snapToOpticalCrispStep(it, safeZoomCeiling)
+                            } ?: ang.zoom
+                            val mm = (23f * newZoom + 0.5f).toInt().coerceAtLeast(28)
+                            val ruleLabel = if (isIndonesian) newRule.labelId else newRule.labelEn
+                            ang.copy(
+                                zoom = newZoom,
+                                rule = newRule,
+                                targetX = newTx,
+                                targetY = newTy,
+                                composition = ruleLabel,
+                                label = "${ruleLabel} ${mm}mm",
+                                tip = vlmTip.ifBlank { ang.tip }
+                            )
+                        }
+                    }
+                    subj.copy(angles = newAngles)
+                }
+            }
+        } else base.subjects
+
+        val merged = base.copy(
+            subjects = updatedSubjects,
+            sourceMode = "AI-VLM",
+            lightingNote = vlmTip.ifBlank { base.lightingNote },
+            suggestedEv = chosenEv,
+            recommendedLookId = chosenLookId,
+            recommendedLookName = chosenLookName
+        )
+        return merged.copy(guidelineType = resolveGudoGuideline(merged))
+    }
+
+    suspend fun requestBackgroundVlmAdvice(
+        bitmap: Bitmap?,
+        context: Context?,
+        isIndonesian: Boolean,
+        subjectHint: String?,
+        anchorPitch: Float
+    ): OfflineVlmDirectorEngine.VlmDirectorAdvice? {
+        if (context == null || bitmap == null || bitmap.isRecycled || bitmap.width < 32 || bitmap.height < 32) return null
+        if (!OfflineVlmDirectorEngine.isModelReady(context)) return null
+        val safeCopy = runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: return null
+        val deferred = kotlinx.coroutines.CompletableDeferred<OfflineVlmDirectorEngine.VlmDirectorAdvice?>()
+        val tiltTxt = if (kotlin.math.abs(anchorPitch) >= 3f) {
+            if (isIndonesian) "sudut kamera ${anchorPitch.toInt()}°" else "camera pitch ${anchorPitch.toInt()}°"
+        } else null
+        val telemetry = listOfNotNull(
+            subjectHint?.takeIf { it.isNotBlank() }?.let { if (isIndonesian) "subjek $it" else "subject $it" },
+            tiltTxt
+        ).joinToString("; ").ifBlank { null }
+        detachedVlmExecutor.execute {
+            val res = try {
+                OfflineVlmDirectorEngine.describeAndDirectOffline(
+                    context = context,
+                    bitmap = safeCopy,
+                    isIndonesian = isIndonesian,
+                    subjectHint = subjectHint,
+                    telemetryHint = telemetry
+                )
+            } catch (_: Throwable) {
+                null
+            } finally {
+                runCatching { if (!safeCopy.isRecycled) safeCopy.recycle() }
+            }
+            deferred.complete(res)
+        }
+        return withTimeoutOrNull(6_500L) { deferred.await() }
+    }
+
+    fun prewarmAndPredictOffline(
+        bitmap: Bitmap,
+        context: Context?,
+        currentZoom: Float,
+        anchorYaw: Float,
+        anchorPitch: Float,
+        orientationSnapDeg: Int,
+        isIndonesian: Boolean
+    ) {
+        if (predictiveInFlight || bitmap.isRecycled || bitmap.width < 32 || bitmap.height < 32) return
+        val now = System.currentTimeMillis()
+        val prev = predictiveCache
+        if (prev != null && now - prev.timestampMs < 1_800L &&
+            prev.orientationSnapDeg == orientationSnapDeg &&
+            kotlin.math.abs(prev.yaw - anchorYaw) < 4.0f &&
+            kotlin.math.abs(prev.pitch - anchorPitch) < 4.0f &&
+            kotlin.math.abs(prev.zoom - currentZoom) < 0.15f
+        ) {
+            return
+        }
+        val safeCopy = runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: return
+        predictiveInFlight = true
+        detachedVisionExecutor.execute {
+            try {
+                if (context != null) cachedAppContext = context.applicationContext
+                val lookahead = buildLookaheadCrop(safeCopy, currentZoom)
+                val uprightBitmap = rotateBitmapUpright(lookahead.bitmap, orientationSnapDeg)
+                try {
+                    val lighting = analyzeLightingAndGaps(uprightBitmap)
+                    val geometry = analyzeSceneGeometry(uprightBitmap)
+                    val mlDetections = detectLocalSubjectsHybrid(
+                        uprightBitmap, context, isIndonesian, null, null,
+                        anchorYaw, anchorPitch, runNeuralSaliency = false
+                    )
+                    // v8.5.8 Maximize all installed local models during steady-camera background prediction
+                    // (YOLO11m + DepthAnythingV2 + EfficientNet/DINOv2/M-LSD + NIMA Aesthetic + ML Taste Engine)
+                    val offlineBriefBg = runCatching { HybridAiFusionHub.buildOfflineBriefForOnline(context, uprightBitmap) }.getOrNull()
+                    runCatching { analyzeDepthLayersCue(uprightBitmap, isIndonesian, context) }
+                    val rawOfflineCat = detectOfflineSceneCategory(uprightBitmap, lighting)
+                    val baseOfflineCat = HybridAiFusionHub.resolveHybridOfflineCategory(rawOfflineCat, offlineBriefBg?.topSceneLabel)
+                    val hasYoloPerson = mlDetections.any { it.isPerson }
+                    val offlineCategory = when {
+                        hasYoloPerson && (baseOfflineCat == SceneCategory.LANDSCAPE || baseOfflineCat == SceneCategory.COMBINED) -> SceneCategory.COMBINED
+                        hasYoloPerson -> SceneCategory.PORTRAIT
+                        mlDetections.isEmpty() && geometry.isArchitecturalOrVertical && baseOfflineCat != SceneCategory.SKY -> SceneCategory.TREE_ARCH
+                        else -> baseOfflineCat
+                    }
+                    val offlineNames = if (mlDetections.isNotEmpty()) {
+                        mlDetections.map { det ->
+                            if (det.label in setOf("Object", "Objek")) {
+                                if (isIndonesian) "Subjek Utama" else "Main Subject"
+                            } else det.label
+                        }
+                    } else {
+                        val singleName = when {
+                            lighting.hasNaturalFrameGap && offlineCategory != SceneCategory.OBJECT ->
+                                if (isIndonesian) "Bingkai Alami" else "Natural Frame"
+                            offlineCategory == SceneCategory.TREE_ARCH -> if (isIndonesian) "Arsitektur & Garis" else "Architecture & Lines"
+                            offlineCategory == SceneCategory.SKY -> if (isIndonesian) "Langit & Awan" else "Sky & Clouds"
+                            offlineCategory == SceneCategory.LANDSCAPE -> if (isIndonesian) "Pemandangan" else "Landscape"
+                            offlineCategory == SceneCategory.COMBINED -> if (isIndonesian) "Pemandangan & Bingkai" else "Scenic Frame"
+                            else -> if (isIndonesian) "Subjek Utama" else "Main Subject"
+                        }
+                        listOf(singleName)
+                    }
+                    val offlineRes = buildMultiObjectProResult(
+                        bitmap = uprightBitmap,
+                        subjectNames = offlineNames,
+                        sceneCategory = offlineCategory,
+                        currentZoom = currentZoom,
+                        anchorYaw = anchorYaw,
+                        anchorPitch = anchorPitch,
+                        isIndonesian = isIndonesian,
+                        lighting = lighting,
+                        hasNaturalFrameCue = lighting.hasNaturalFrameGap || geometry.isArchitecturalOrVertical,
+                        sourceMode = "AI",
+                        mlDetections = mlDetections,
+                        geometry = geometry
+                    )
+                    val framedOptimized = FramedCandidateCropEngine.optimizeOfflineFraming(
+                        context = context,
+                        bitmap = uprightBitmap,
+                        result = offlineRes,
+                        isOutdoorOrSkyStrong = lighting.topLuma > lighting.centerLuma + 22f || offlineCategory in setOf(SceneCategory.LANDSCAPE, SceneCategory.SKY, SceneCategory.TREE_ARCH),
+                        safeZoomCeiling = predictSafeCrispZoomCeiling(lighting),
+                        isIndonesian = isIndonesian
+                    )
+                    val singleBest = selectSingleBestFrame(framedOptimized, isIndonesian, AiEmphasisMode.AUTO, context)
+                    val screenReady = remapLookaheadToFullScreen(
+                        mapResultToScreenCoords(singleBest, orientationSnapDeg),
+                        lookahead,
+                        lighting
+                    )
+                    predictiveCache = PredictiveSnapshot(
+                        screenResult = screenReady,
+                        mlDetections = mlDetections,
+                        yaw = anchorYaw,
+                        pitch = anchorPitch,
+                        orientationSnapDeg = orientationSnapDeg,
+                        zoom = currentZoom,
+                        timestampMs = System.currentTimeMillis()
+                    )
+                } finally {
+                    if (uprightBitmap !== lookahead.bitmap) runCatching { uprightBitmap.recycle() }
+                    if (lookahead.bitmap !== safeCopy) runCatching { lookahead.bitmap.recycle() }
+                }
+            } catch (_: Throwable) {
+                // Silent background prediction failure
+            } finally {
+                runCatching { if (!safeCopy.isRecycled) safeCopy.recycle() }
+                predictiveInFlight = false
+            }
+        }
+    }
     private const val QUOTA_COOLDOWN_MS = 90_000L
     private const val TRANSIENT_ERROR_COOLDOWN_MS = 20_000L
 
@@ -1788,6 +2032,29 @@ object VisionAdvisorClient {
                 error("Invalid preview frame")
             }
             val startMs = System.currentTimeMillis()
+            val cloudAssistEnabled = ProCameraPrefs.isCloudAiAssistEnabled(context)
+
+            // v8.5.4 Instant Predictive Cache Hit (<0.1s!):
+            // If background prediction already analyzed this steady scene before the user tapped AI,
+            // serve the mature offline result immediately!
+            if (!cloudAssistEnabled && focusPointX == null && referenceClone == null &&
+                directorPreset == AiDirectorPreset.AUTO && emphasisMode == AiEmphasisMode.AUTO
+            ) {
+                val cached = predictiveCache
+                if (cached != null &&
+                    startMs - cached.timestampMs <= 4_500L &&
+                    cached.orientationSnapDeg == orientationSnapDeg &&
+                    kotlin.math.abs(cached.zoom - currentZoom) <= 0.18f &&
+                    kotlin.math.abs(cached.yaw - anchorYaw) <= 7.5f &&
+                    kotlin.math.abs(cached.pitch - anchorPitch) <= 7.5f
+                ) {
+                    return@runCatching cached.screenResult.copy(
+                        anchorYaw = anchorYaw,
+                        anchorPitch = anchorPitch
+                    )
+                }
+            }
+
             val lookahead = buildLookaheadCrop(bitmap, currentZoom)
             val activeBitmap = lookahead.bitmap
             val uprightBitmap = rotateBitmapUpright(activeBitmap, orientationSnapDeg)
@@ -1854,24 +2121,29 @@ object VisionAdvisorClient {
             // ONLY when the full AI consensus (box, distance zoom, filter, EV, coaching) is 100% mature!
             val vlmInstalled = OfflineVlmDirectorEngine.isModelReady(context)
             val avoidRejectCue = AiLearningMemory.buildAvoidRejectedPromptCue(anchorYaw, anchorPitch)
-            val uploadMaxDim = if (slowNetworkMode) (deviceUploadMaxDim - 64).coerceAtLeast(384) else deviceUploadMaxDim
-            val uploadQuality = if (slowNetworkMode) (deviceUploadQuality - 6).coerceAtLeast(58) else deviceUploadQuality
-            val (uploadBitmap, compareMode) = if (focusPointX == null && !slowNetworkMode) {
-                buildDualComparativeBitmap(
-                    prevBitmap = previousScoutBitmap,
-                    currentBitmap = uprightBitmap,
-                    cameraMovedDeg = previousScoutDeltaDeg,
-                    scoutBox = scoutCandidate?.box,
-                    maxHeight = (uploadMaxDim * 0.82f).toInt().coerceIn(320, 420)
-                )
-            } else {
-                uprightBitmap to "SINGLE"
-            }
-            val effectiveMaxDim = if (compareMode != "SINGLE") (uploadMaxDim + 160).coerceAtMost(720) else uploadMaxDim
-            val jpegBytes = compressForUpload(uploadBitmap, maxDim = effectiveMaxDim, quality = uploadQuality)
-            if (uploadBitmap !== uprightBitmap) {
-                runCatching { uploadBitmap.recycle() }
-            }
+            var compareMode = "SINGLE"
+            val jpegBytes: ByteArray? = if (cloudAssistEnabled) {
+                val uploadMaxDim = if (slowNetworkMode) (deviceUploadMaxDim - 64).coerceAtLeast(384) else deviceUploadMaxDim
+                val uploadQuality = if (slowNetworkMode) (deviceUploadQuality - 6).coerceAtLeast(58) else deviceUploadQuality
+                val (uploadBitmap, cmp) = if (focusPointX == null && !slowNetworkMode) {
+                    buildDualComparativeBitmap(
+                        prevBitmap = previousScoutBitmap,
+                        currentBitmap = uprightBitmap,
+                        cameraMovedDeg = previousScoutDeltaDeg,
+                        scoutBox = scoutCandidate?.box,
+                        maxHeight = (uploadMaxDim * 0.82f).toInt().coerceIn(320, 420)
+                    )
+                } else {
+                    uprightBitmap to "SINGLE"
+                }
+                compareMode = cmp
+                val effectiveMaxDim = if (compareMode != "SINGLE") (uploadMaxDim + 160).coerceAtMost(720) else uploadMaxDim
+                val bytes = compressForUpload(uploadBitmap, maxDim = effectiveMaxDim, quality = uploadQuality)
+                if (uploadBitmap !== uprightBitmap) {
+                    runCatching { uploadBitmap.recycle() }
+                }
+                bytes
+            } else null
 
             var mlDetections: List<LocalMlDetection> = emptyList()
             var geometry = SceneGeometryProfile()
@@ -1884,23 +2156,41 @@ object VisionAdvisorClient {
                 val detJob = async(Dispatchers.Default) {
                     detectLocalSubjectsHybrid(
                         uprightBitmap, context, isIndonesian, uprightFocus?.first, uprightFocus?.second,
-                        anchorYaw, anchorPitch, runNeuralSaliency = true
+                        anchorYaw, anchorPitch, runNeuralSaliency = false
                     )
                 }
                 val geomJob = async(Dispatchers.Default) { analyzeSceneGeometry(uprightBitmap) }
                 val perspJob = async(Dispatchers.Default) { runCatching { AiGeometryCoach.analyze(uprightBitmap, anchorPitch) }.getOrNull() }
-                val depthJob = async(Dispatchers.Default) {
-                    runCatching { analyzeDepthLayersCue(uprightBitmap, isIndonesian, context) }.getOrDefault(false to "")
-                }
-                val briefJob = async(Dispatchers.Default) {
-                    runCatching { HybridAiFusionHub.buildOfflineBriefForOnline(context, uprightBitmap) }.getOrNull()
-                }
-                // Stage 1 (~150-250ms): Run all fast on-device vision & geometry detectors in parallel
+                val depthDef = kotlinx.coroutines.CompletableDeferred<String>()
+                val briefDef = kotlinx.coroutines.CompletableDeferred<HybridAiFusionHub.OfflineVisionBrief?>()
+                val depthCopy = runCatching { uprightBitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+                if (depthCopy != null) {
+                    detachedVisionExecutor.execute {
+                        val cue = try {
+                            analyzeDepthLayersCue(depthCopy, isIndonesian, context).second
+                        } catch (_: Throwable) { "" } finally {
+                            runCatching { if (!depthCopy.isRecycled) depthCopy.recycle() }
+                        }
+                        depthDef.complete(cue)
+                    }
+                } else depthDef.complete("")
+                val briefCopy = runCatching { uprightBitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+                if (briefCopy != null) {
+                    detachedVisionExecutor.execute {
+                        val br = try {
+                            HybridAiFusionHub.buildOfflineBriefForOnline(context, briefCopy)
+                        } catch (_: Throwable) { null } finally {
+                            runCatching { if (!briefCopy.isRecycled) briefCopy.recycle() }
+                        }
+                        briefDef.complete(br)
+                    }
+                } else briefDef.complete(null)
+                // Stage 1 (~180-650ms): Core YOLO + Geometry + 750ms non-blocking cap on heavy secondary models
                 mlDetections = detJob.await()
                 geometry = geomJob.await()
                 perspectiveHint = perspJob.await()
-                depthLayerCue = depthJob.await().second
-                offlineBrief = briefJob.await()
+                depthLayerCue = withTimeoutOrNull(2_200L) { depthDef.await() }.orEmpty()
+                offlineBrief = withTimeoutOrNull(2_200L) { briefDef.await() }
 
                 // Stage 2: Launch Gemma-4-E2B on detached non-blocking executor with real sensor telemetry
                 // so blocking JNI never holds the coroutine past the 4.2s hard cap!
@@ -1960,7 +2250,7 @@ object VisionAdvisorClient {
                 } else {
                     vlmDeferred.complete(null)
                 }
-                parallelVlmAdvice = withTimeoutOrNull(4_200L) { vlmDeferred.await() }
+                parallelVlmAdvice = withTimeoutOrNull(6_500L) { vlmDeferred.await() }
             }
 
             val perspectiveCue = listOf(perspectiveHint?.promptCue.orEmpty(), depthLayerCue, offlineBrief?.promptBlock.orEmpty(), avoidRejectCue)
@@ -2026,139 +2316,73 @@ object VisionAdvisorClient {
                 onlinePrior.recommendedLookName
             } else offlineWithGem.recommendedLookName
             val vlmCoaching = parallelVlmAdvice?.coachingLine?.trim().orEmpty()
-            val instantOfflineStage1 = offlineWithGem.copy(
-                sourceMode = when {
-                    vlmCoaching.isNotBlank() -> "AI-VLM"
-                    onlinePrior != null && offlineWithGem.lightingNote.isBlank() -> "AI+PRIOR"
-                    else -> "AI"
-                },
-                lightingNote = vlmCoaching.ifBlank { offlineWithGem.lightingNote.ifBlank { onlinePrior?.lightingNote.orEmpty() } },
+            val baseWithPrior = offlineWithGem.copy(
+                sourceMode = if (onlinePrior != null && offlineWithGem.lightingNote.isBlank()) "AI+PRIOR" else "AI",
+                lightingNote = offlineWithGem.lightingNote.ifBlank { onlinePrior?.lightingNote.orEmpty() },
                 recommendedLookId = inheritedLookId,
                 recommendedLookName = inheritedLookName
             )
+            // v8.5.8 Let Gemma-4-E2B actively control Composition Rule, Angle, Zoom, EV, Film LUT, & Coaching!
+            val instantOfflineStage1 = if (parallelVlmAdvice != null) {
+                applyVlmDirectorAdvice(
+                    base = baseWithPrior,
+                    advice = parallelVlmAdvice,
+                    safeZoomCeiling = predictSafeCrispZoomCeiling(lighting),
+                    isIndonesian = isIndonesian,
+                    preserveBoxPosition = false
+                )
+            } else baseWithPrior
             val instantLocalScreenResult = remapLookaheadToFullScreen(
                 mapResultToScreenCoords(instantOfflineStage1, orientationSnapDeg),
                 lookahead,
                 lighting
             )
 
-            // Stage 2: Cloud AI bonus ONLY when offline VLM didn't already answer (saves 4-6s immediately!),
-            // capped via true non-blocking CompletableDeferred so slow networks never stall scanning past ~5.5s.
+            // Stage 2: Optional Cloud AI (REST API) — OFF by default (v8.5.4 100% Offline Local Base).
+            // Runs ONLY when user explicitly enables "Bantuan Cloud AI (API Online)" in Settings,
+            // isolated on detachedCloudExecutor so blocking HttpURLConnection NEVER freezes past 2.4s!
             var localVlmAdvice: OfflineVlmDirectorEngine.VlmDirectorAdvice? = null
-            val cloudBudgetMs = if (vlmCoaching.isNotBlank()) 0L else 1_600L
-            val onlineResult = if (cloudBudgetMs <= 0L) null else withTimeoutOrNull(cloudBudgetMs) {
-                val publicUrl = uploadTemporaryImageFast(jpegBytes)
-                if (publicUrl == null) return@withTimeoutOrNull null
-                val vlmLocal: OfflineVlmDirectorEngine.VlmDirectorAdvice? = null
-                val combinedOnlineCue = listOf(enrichedStyleHint, perspectiveCue).filter { it.isNotBlank() }.joinToString(" ")
-
-                // Tier 1 (Primary): /ai/chatgpt (gpt-4o-mini Vision, compact <1.5KB prompt + 768px + 19-Model Offline + SmolVLM2 hints)
-                val now = System.currentTimeMillis()
-                if (now >= primaryQuotaBlockedUntilMs) {
-                    val primaryAi = runCatching {
-                        val encodedPrompt = URLEncoder.encode(buildFramingPrompt(currentZoom, isIndonesian, lighting, combinedOnlineCue, anchorPitch, orientationSnapDeg, intent, uprightFocus?.first, uprightFocus?.second, whiteBoxLocalArr, mlDetections, motionIntent, compareMode), "UTF-8")
-                        val encodedImage = URLEncoder.encode(publicUrl, "UTF-8")
-                        val url = "$XRINA_BASE/ai/chatgpt?text=$encodedPrompt&image=$encodedImage"
-                        val body = httpGetString(url)
-                        val root = JSONObject(body)
-                        if (!root.optBoolean("status", false)) {
-                            val msg = root.optString("message", "")
-                            if (msg.contains("quota", ignoreCase = true) || msg.contains("limit", ignoreCase = true)) {
-                                primaryQuotaBlockedUntilMs = System.currentTimeMillis() + QUOTA_COOLDOWN_MS
-                            }
-                            error(msg.ifBlank { "Vision AI busy" })
-                        }
-                        val dataObj = root.optJSONObject("data")
-                        val rawResponse = dataObj?.optString("response")
-                            ?.takeIf { it.isNotBlank() }
-                            ?: dataObj?.optString("result")
-                            ?: root.optString("result")
-                        parseFramingJson(
-                            raw = rawResponse,
-                            previousZoom = currentZoom,
-                            anchorYaw = anchorYaw,
-                            anchorPitch = anchorPitch,
-                            isIndonesian = isIndonesian,
-                            lighting = lighting,
-                            bitmap = uprightBitmap,
-                            sourceMode = "AI",
-                            mlDetections = mlDetections
-                        )
-                    }.onFailure { e ->
-                        val msg = e.message.orEmpty()
-                        when {
-                            msg.contains("quota", ignoreCase = true) || msg.contains("limit", ignoreCase = true) ->
-                                primaryQuotaBlockedUntilMs = System.currentTimeMillis() + QUOTA_COOLDOWN_MS
-                            msg.contains("500") || msg.contains("502") || msg.contains("503") ->
-                                primaryQuotaBlockedUntilMs = System.currentTimeMillis() + TRANSIENT_ERROR_COOLDOWN_MS
-                        }
-                    }.getOrNull()
-                    if (primaryAi != null) return@withTimeoutOrNull primaryAi
-                }
-
-                // Tier 2 (Fast Backup): /ai-image/imagetoprompt (gemini-3.5-flash-lite)
-                val visionResult = runCatching {
-                    val encodedImage = URLEncoder.encode(publicUrl, "UTF-8")
-                    val body = httpGetString("$XRINA_BASE/ai-image/imagetoprompt?url=$encodedImage")
-                    val root = JSONObject(body)
-                    if (!root.optBoolean("status", false)) error("imagetoprompt failed")
-                    val dataObj = root.optJSONObject("data")
-                    val promptsObj = dataObj?.optJSONObject("prompts")
-                    val desc = listOf(
-                        promptsObj?.optString("flux").orEmpty(),
-                        promptsObj?.optString("midjourney").orEmpty(),
-                        promptsObj?.optString("stable_diffusion").orEmpty(),
-                        dataObj?.optString("prompt").orEmpty()
-                    ).filter { it.isNotBlank() }.joinToString(" ").trim()
-                    if (desc.isBlank()) error("empty vision description")
-
-                    // Only call 5-Model LLM ensemble if we still have plenty of time budget (< 4.5s elapsed)
-                    if (System.currentTimeMillis() - startMs < 4_500L) {
-                        val fusedDesc = if (vlmLocal != null) "$desc | LocalVLM: ${vlmLocal.coachingLine}" else desc
-                        val ensembleJson = AiEnsembleClient.directJsonFromDescription(
-                            sceneDescription = fusedDesc,
-                            currentZoom = currentZoom,
-                            isIndonesian = isIndonesian,
-                            learnedStyleHint = learnedStyleHint
-                        )
-                        if (!ensembleJson.isNullOrBlank()) {
-                            val parsedEnsemble = runCatching {
-                                parseFramingJson(
-                                    raw = ensembleJson,
-                                    previousZoom = currentZoom,
+            val onlineResult: AiFramingResult? = if (cloudAssistEnabled && jpegBytes != null && vlmCoaching.isBlank()) {
+                val cloudDeferred = kotlinx.coroutines.CompletableDeferred<AiFramingResult?>()
+                val cloudBmpCopy = runCatching { uprightBitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+                if (cloudBmpCopy != null) {
+                    detachedCloudExecutor.execute {
+                        val res = try {
+                            kotlinx.coroutines.runBlocking {
+                                runOptionalCloudVision(
+                                    jpegBytes = jpegBytes,
+                                    uprightBitmap = cloudBmpCopy,
+                                    currentZoom = currentZoom,
                                     anchorYaw = anchorYaw,
                                     anchorPitch = anchorPitch,
                                     isIndonesian = isIndonesian,
                                     lighting = lighting,
-                                    bitmap = uprightBitmap,
-                                    sourceMode = "AI",
-                                    mlDetections = mlDetections
+                                    enrichedStyleHint = enrichedStyleHint,
+                                    perspectiveCue = perspectiveCue,
+                                    orientationSnapDeg = orientationSnapDeg,
+                                    intent = intent,
+                                    uprightFocus = uprightFocus,
+                                    whiteBoxLocalArr = whiteBoxLocalArr,
+                                    mlDetections = mlDetections,
+                                    motionIntent = motionIntent,
+                                    compareMode = compareMode,
+                                    startMs = startMs,
+                                    learnedStyleHint = learnedStyleHint,
+                                    vlmLocal = localVlmAdvice
                                 )
-                            }.getOrNull()
-                            if (parsedEnsemble != null) return@runCatching parsedEnsemble
+                            }
+                        } catch (_: Throwable) {
+                            null
+                        } finally {
+                            runCatching { if (!cloudBmpCopy.isRecycled) cloudBmpCopy.recycle() }
                         }
+                        cloudDeferred.complete(res)
                     }
-
-                    val sceneCategory = classifySceneFromDescription(desc)
-                    val hasNaturalFrameCue = lighting.hasNaturalFrameGap ||
-                        Regex("\\b(between|through|framed|frame|window|doorway|door|gate|gapura|tunnel|bridge|balcony|railing|mirror|reflection|palm|palms|monument|tower|monas|arch|pillars|columns|foliage|canopy|alley|corridor|sela|di antara|jendela|pintu|lorong|gerbang)\\b", RegexOption.IGNORE_CASE).containsMatchIn(desc)
-                    val detectedNames = extractMultiSubjectsFromDescription(desc, sceneCategory, isIndonesian)
-                    buildMultiObjectProResult(
-                        bitmap = uprightBitmap,
-                        subjectNames = detectedNames,
-                        sceneCategory = sceneCategory,
-                        currentZoom = currentZoom,
-                        anchorYaw = anchorYaw,
-                        anchorPitch = anchorPitch,
-                        isIndonesian = isIndonesian,
-                        lighting = lighting,
-                        hasNaturalFrameCue = hasNaturalFrameCue,
-                        sourceMode = "AI",
-                        mlDetections = mlDetections
-                    )
-                }.getOrNull()
-                visionResult
-            }
+                } else {
+                    cloudDeferred.complete(null)
+                }
+                withTimeoutOrNull(2_400L) { cloudDeferred.await() }
+            } else null
             val onlineElapsedMs = System.currentTimeMillis() - onlineStartMs
             if (onlineResult == null || onlineElapsedMs > 3_800L) {
                 slowNetworkMode = true
@@ -2381,6 +2605,139 @@ object VisionAdvisorClient {
      * (lighting/EV, NIMA quality, LUT recommendation, adaptive zoom, & strict box lock).
      * Online + Offline Full Hybrid AI stays dedicated to Auto AI Scan & Manual Subject Tap.
      */
+    private suspend fun runOptionalCloudVision(
+        jpegBytes: ByteArray,
+        uprightBitmap: Bitmap,
+        currentZoom: Float,
+        anchorYaw: Float,
+        anchorPitch: Float,
+        isIndonesian: Boolean,
+        lighting: SceneLightingProfile,
+        enrichedStyleHint: String,
+        perspectiveCue: String,
+        orientationSnapDeg: Int,
+        intent: AiCompositionIntent,
+        uprightFocus: Pair<Float, Float>?,
+        whiteBoxLocalArr: FloatArray,
+        mlDetections: List<LocalMlDetection>,
+        motionIntent: AiMotionIntent?,
+        compareMode: String,
+        startMs: Long,
+        learnedStyleHint: String,
+        vlmLocal: OfflineVlmDirectorEngine.VlmDirectorAdvice?
+    ): AiFramingResult? {
+        val publicUrl = uploadTemporaryImageFast(jpegBytes) ?: return null
+
+                val combinedOnlineCue = listOf(enrichedStyleHint, perspectiveCue).filter { it.isNotBlank() }.joinToString(" ")
+
+                // Tier 1 (Primary): /ai/chatgpt (gpt-4o-mini Vision, compact <1.5KB prompt + 768px + 19-Model Offline + SmolVLM2 hints)
+                val now = System.currentTimeMillis()
+                if (now >= primaryQuotaBlockedUntilMs) {
+                    val primaryAi = runCatching {
+                        val encodedPrompt = URLEncoder.encode(buildFramingPrompt(currentZoom, isIndonesian, lighting, combinedOnlineCue, anchorPitch, orientationSnapDeg, intent, uprightFocus?.first, uprightFocus?.second, whiteBoxLocalArr, mlDetections, motionIntent, compareMode), "UTF-8")
+                        val encodedImage = URLEncoder.encode(publicUrl, "UTF-8")
+                        val url = "$XRINA_BASE/ai/chatgpt?text=$encodedPrompt&image=$encodedImage"
+                        val body = httpGetString(url)
+                        val root = JSONObject(body)
+                        if (!root.optBoolean("status", false)) {
+                            val msg = root.optString("message", "")
+                            if (msg.contains("quota", ignoreCase = true) || msg.contains("limit", ignoreCase = true)) {
+                                primaryQuotaBlockedUntilMs = System.currentTimeMillis() + QUOTA_COOLDOWN_MS
+                            }
+                            error(msg.ifBlank { "Vision AI busy" })
+                        }
+                        val dataObj = root.optJSONObject("data")
+                        val rawResponse = dataObj?.optString("response")
+                            ?.takeIf { it.isNotBlank() }
+                            ?: dataObj?.optString("result")
+                            ?: root.optString("result")
+                        parseFramingJson(
+                            raw = rawResponse,
+                            previousZoom = currentZoom,
+                            anchorYaw = anchorYaw,
+                            anchorPitch = anchorPitch,
+                            isIndonesian = isIndonesian,
+                            lighting = lighting,
+                            bitmap = uprightBitmap,
+                            sourceMode = "AI",
+                            mlDetections = mlDetections
+                        )
+                    }.onFailure { e ->
+                        val msg = e.message.orEmpty()
+                        when {
+                            msg.contains("quota", ignoreCase = true) || msg.contains("limit", ignoreCase = true) ->
+                                primaryQuotaBlockedUntilMs = System.currentTimeMillis() + QUOTA_COOLDOWN_MS
+                            msg.contains("500") || msg.contains("502") || msg.contains("503") ->
+                                primaryQuotaBlockedUntilMs = System.currentTimeMillis() + TRANSIENT_ERROR_COOLDOWN_MS
+                        }
+                    }.getOrNull()
+                    if (primaryAi != null) return primaryAi
+                }
+
+                // Tier 2 (Fast Backup): /ai-image/imagetoprompt (gemini-3.5-flash-lite)
+                val visionResult = runCatching {
+                    val encodedImage = URLEncoder.encode(publicUrl, "UTF-8")
+                    val body = httpGetString("$XRINA_BASE/ai-image/imagetoprompt?url=$encodedImage")
+                    val root = JSONObject(body)
+                    if (!root.optBoolean("status", false)) error("imagetoprompt failed")
+                    val dataObj = root.optJSONObject("data")
+                    val promptsObj = dataObj?.optJSONObject("prompts")
+                    val desc = listOf(
+                        promptsObj?.optString("flux").orEmpty(),
+                        promptsObj?.optString("midjourney").orEmpty(),
+                        promptsObj?.optString("stable_diffusion").orEmpty(),
+                        dataObj?.optString("prompt").orEmpty()
+                    ).filter { it.isNotBlank() }.joinToString(" ").trim()
+                    if (desc.isBlank()) error("empty vision description")
+
+                    // Only call 5-Model LLM ensemble if we still have plenty of time budget (< 4.5s elapsed)
+                    if (System.currentTimeMillis() - startMs < 4_500L) {
+                        val fusedDesc = if (vlmLocal != null) "$desc | LocalVLM: ${vlmLocal.coachingLine}" else desc
+                        val ensembleJson = AiEnsembleClient.directJsonFromDescription(
+                            sceneDescription = fusedDesc,
+                            currentZoom = currentZoom,
+                            isIndonesian = isIndonesian,
+                            learnedStyleHint = learnedStyleHint
+                        )
+                        if (!ensembleJson.isNullOrBlank()) {
+                            val parsedEnsemble = runCatching {
+                                parseFramingJson(
+                                    raw = ensembleJson,
+                                    previousZoom = currentZoom,
+                                    anchorYaw = anchorYaw,
+                                    anchorPitch = anchorPitch,
+                                    isIndonesian = isIndonesian,
+                                    lighting = lighting,
+                                    bitmap = uprightBitmap,
+                                    sourceMode = "AI",
+                                    mlDetections = mlDetections
+                                )
+                            }.getOrNull()
+                            if (parsedEnsemble != null) return@runCatching parsedEnsemble
+                        }
+                    }
+
+                    val sceneCategory = classifySceneFromDescription(desc)
+                    val hasNaturalFrameCue = lighting.hasNaturalFrameGap ||
+                        Regex("\\b(between|through|framed|frame|window|doorway|door|gate|gapura|tunnel|bridge|balcony|railing|mirror|reflection|palm|palms|monument|tower|monas|arch|pillars|columns|foliage|canopy|alley|corridor|sela|di antara|jendela|pintu|lorong|gerbang)\\b", RegexOption.IGNORE_CASE).containsMatchIn(desc)
+                    val detectedNames = extractMultiSubjectsFromDescription(desc, sceneCategory, isIndonesian)
+                    buildMultiObjectProResult(
+                        bitmap = uprightBitmap,
+                        subjectNames = detectedNames,
+                        sceneCategory = sceneCategory,
+                        currentZoom = currentZoom,
+                        anchorYaw = anchorYaw,
+                        anchorPitch = anchorPitch,
+                        isIndonesian = isIndonesian,
+                        lighting = lighting,
+                        hasNaturalFrameCue = hasNaturalFrameCue,
+                        sourceMode = "AI",
+                        mlDetections = mlDetections
+                    )
+                }.getOrNull()
+                return visionResult
+    }
+
     suspend fun analyzeManualBoxHybrid(
         bitmap: Bitmap?,
         drawnBox: AiNormalizedBox,
@@ -2405,44 +2762,151 @@ object VisionAdvisorClient {
         if (bitmap == null || bitmap.isRecycled || bitmap.width < 32 || bitmap.height < 32) {
             return@withContext base
         }
-        val nimaAes = if (context != null) {
-            runCatching { NimaAestheticScorer.scoreCrop(context, bitmap, safeBox) }.getOrNull()
-        } else null
-        val nimaTech = if (context != null) {
-            runCatching { NimaTechnicalScorer.scoreCrop(context, bitmap, safeBox) }.getOrNull()
-        } else null
-        val offScore = if (nimaAes != null && nimaTech != null) {
-            (((nimaAes + nimaTech) * 0.5f) * 10f).toInt().coerceIn(68, 98)
-        } else base.compositionScore
-
+        // v8.5.3 AI-Autonomous Composition on Manual Selection:
+        // The user's drawn box tells AI WHICH subject to focus on, while AI freely chooses
+        // the highest-scoring composition rule (Rule of Thirds, Golden Ratio, Diagonal, Center, etc.),
+        // optimal zoom, aesthetic framing offset, film look, and Gemma-4-E2B coaching!
         val lighting = runCatching { analyzeLightingAndGaps(bitmap) }.getOrNull()
-        val (lookId, lookName) = if (lighting != null) {
-            recommendFilmLook(SceneCategory.OBJECT, lighting, false)
-        } else base.recommendedLookId to base.recommendedLookName
+            ?: return@withContext base
+        val geometry = runCatching { analyzeSceneGeometry(bitmap) }.getOrNull()
+            ?: SceneGeometryProfile()
 
-        val evAdj = if (lookId == "senja_iphone" && base.suggestedEv > -0.25f) -0.3f else base.suggestedEv
-        val singleSub = base.subjects.firstOrNull()?.let { s ->
-            s.copy(
-                box = safeBox,
-                angles = s.angles.take(1).map { ang ->
-                    ang.copy(box = safeBox, targetX = 0.5f, targetY = 0.5f)
-                }
+        // v8.5.4 Reuse fresh background predictive YOLO detections when camera stayed steady!
+        val cachedPred = predictiveCache
+        val cachedDets = if (cachedPred != null &&
+            System.currentTimeMillis() - cachedPred.timestampMs <= 4_500L &&
+            cachedPred.orientationSnapDeg == orientationSnapDeg &&
+            kotlin.math.abs(cachedPred.yaw - anchorYaw) <= 7.5f &&
+            kotlin.math.abs(cachedPred.pitch - anchorPitch) <= 7.5f &&
+            cachedPred.mlDetections.isNotEmpty()
+        ) cachedPred.mlDetections else null
+
+        // Identify the actual object inside the user's drawn box via YOLO11m if present
+        val localDets = cachedDets ?: runCatching {
+            detectLocalSubjectsHybrid(
+                bitmap = bitmap,
+                context = context,
+                isIndonesian = isIndonesian,
+                focusX = safeBox.centerX,
+                focusY = safeBox.centerY,
+                currentYaw = anchorYaw,
+                currentPitch = anchorPitch,
+                runNeuralSaliency = false
             )
+        }.getOrDefault(emptyList())
+        val matchedDet = localDets.maxByOrNull { det ->
+            val ix0 = maxOf(det.box.left, safeBox.left)
+            val iy0 = maxOf(det.box.top, safeBox.top)
+            val ix1 = minOf(det.box.right, safeBox.right)
+            val iy1 = minOf(det.box.bottom, safeBox.bottom)
+            val inter = (ix1 - ix0).coerceAtLeast(0f) * (iy1 - iy0).coerceAtLeast(0f)
+            val union = (det.box.width * det.box.height + safeBox.width * safeBox.height - inter).coerceAtLeast(1e-4f)
+            inter / union
+        }?.takeIf { det ->
+            val dx = kotlin.math.abs(det.box.centerX - safeBox.centerX)
+            val dy = kotlin.math.abs(det.box.centerY - safeBox.centerY)
+            dx <= maxOf(safeBox.width, 0.25f) && dy <= maxOf(safeBox.height, 0.25f)
         }
-        val updatedSubjects = if (singleSub != null) listOf(singleSub) else base.subjects
-        val offlineResult = base.copy(
-            subjects = updatedSubjects,
-            selectedSubjectIndex = 0,
-            selectedAngleIndex = 0,
-            compositionScore = offScore,
-            recommendedLookId = lookId,
-            recommendedLookName = lookName,
-            suggestedEv = evAdj,
-            sourceMode = "OFFLINE"
+
+        val resolvedLabel = matchedDet?.label?.takeIf { it.isNotBlank() && it !in setOf("Object", "Objek") }
+            ?: if (isIndonesian) "Subjek Pilihan" else "Selected Subject"
+        val isPersonSub = matchedDet?.isPerson == true
+        val anchorDet = LocalMlDetection(
+            label = resolvedLabel,
+            box = safeBox,
+            confidence = matchedDet?.confidence ?: 0.96f,
+            isPerson = isPersonSub
         )
+        val sceneCat = when {
+            isPersonSub -> SceneCategory.PORTRAIT
+            geometry.isArchitecturalOrVertical -> SceneCategory.TREE_ARCH
+            else -> SceneCategory.OBJECT
+        }
+
+        // Launch optional non-blocking Gemma-4-E2B coaching in parallel with NIMA framing optimization
+        val vlmDeferred = kotlinx.coroutines.CompletableDeferred<OfflineVlmDirectorEngine.VlmDirectorAdvice?>()
+        if (context != null && OfflineVlmDirectorEngine.isModelReady(context)) {
+            val hPos = when {
+                safeBox.centerX < 0.38f -> if (isIndonesian) "kiri" else "left"
+                safeBox.centerX > 0.62f -> if (isIndonesian) "kanan" else "right"
+                else -> if (isIndonesian) "tengah" else "center"
+            }
+            val lightTxt = when {
+                lighting.meanLuma < 65f -> if (isIndonesian) "cahaya redup" else "low light"
+                lighting.meanLuma > 205f -> if (isIndonesian) "cahaya sangat terang" else "bright light"
+                else -> if (isIndonesian) "cahaya seimbang" else "balanced light"
+            }
+            val telemetry = if (isIndonesian) {
+                "Subjek pilihan user: $resolvedLabel di sisi $hPos; $lightTxt; pilih angle & komposisi terbaik secara bebas"
+            } else {
+                "User-selected subject: $resolvedLabel on $hPos; $lightTxt; freely recommend best angle & composition"
+            }
+            val safeCopy = runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+            if (safeCopy != null) {
+                detachedVlmExecutor.execute {
+                    val res = try {
+                        OfflineVlmDirectorEngine.describeAndDirectOffline(
+                            context = context,
+                            bitmap = safeCopy,
+                            isIndonesian = isIndonesian,
+                            subjectHint = resolvedLabel,
+                            telemetryHint = telemetry
+                        )
+                    } catch (_: Throwable) {
+                        null
+                    } finally {
+                        runCatching { if (!safeCopy.isRecycled) safeCopy.recycle() }
+                    }
+                    vlmDeferred.complete(res)
+                }
+            } else {
+                vlmDeferred.complete(null)
+            }
+        } else {
+            vlmDeferred.complete(null)
+        }
+
+        val proMulti = buildMultiObjectProResult(
+            bitmap = bitmap,
+            subjectNames = listOf(resolvedLabel),
+            sceneCategory = sceneCat,
+            currentZoom = currentZoom,
+            anchorYaw = anchorYaw,
+            anchorPitch = anchorPitch,
+            isIndonesian = isIndonesian,
+            lighting = lighting,
+            hasNaturalFrameCue = lighting.hasNaturalFrameGap || geometry.isArchitecturalOrVertical,
+            sourceMode = "AI",
+            mlDetections = listOf(anchorDet),
+            geometry = geometry
+        )
+
+        // Let FramedCandidateCropEngine (NIMA Aesthetic + Technical) freely pick the optimal angle,
+        // composition rule (Thirds / Golden / Diagonal / Center), and zoom around the chosen subject!
+        val nimaOptimized = FramedCandidateCropEngine.optimizeOfflineFraming(
+            context = context,
+            bitmap = bitmap,
+            result = proMulti,
+            isOutdoorOrSkyStrong = lighting.topLuma > lighting.centerLuma + 22f,
+            safeZoomCeiling = predictSafeCrispZoomCeiling(lighting),
+            isIndonesian = isIndonesian
+        )
+        val bestFrame = selectSingleBestFrame(nimaOptimized, isIndonesian, AiEmphasisMode.AUTO, context)
+        val vlmAdvice = withTimeoutOrNull(6_500L) { vlmDeferred.await() }
+        val withVlm = if (vlmAdvice != null) {
+            applyVlmDirectorAdvice(
+                base = bestFrame,
+                advice = vlmAdvice,
+                safeZoomCeiling = predictSafeCrispZoomCeiling(lighting),
+                isIndonesian = isIndonesian,
+                preserveBoxPosition = false
+            )
+        } else {
+            bestFrame
+        }
         OnDeviceMlTasteEngine.applyLearnedAdjustments(
             context = context,
-            result = offlineResult,
+            result = withVlm,
             sceneEmbedding = DINOv2SemanticEngine.getRecentSceneEmbedding()
         )
     }

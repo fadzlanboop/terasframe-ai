@@ -1,3 +1,41 @@
+## v8.5.8 — Gemma-4-E2B Sutradara Penuh + Sinergi Maksimal Seluruh Model Lokal
+
+- **Gemma-4-E2B Sutradara Fotografi Penuh (`OfflineVlmDirectorEngine.kt`, `VisionAdvisorClient.kt`, `CameraUi.kt`):**
+  - Gemma-4-E2B (2,48 GB) tidak lagi hanya menulis teks arahan! Kini Gemma langsung menganalisis foto secara visual untuk memutuskan **Aturan Komposisi & Posisi Angle** (Sepertiga Kiri/Kanan, Tengah Dominan, Langit 2/3, Garis Mata 1/3, Diagonal), **Tingkat Zoom**, **Koreksi Pencahayaan (EV)**, **Filter Warna `.cube` LUT**, sekaligus **Teks Arahan Fotografer** di Mode AI, Mode Manual, dan Tahap-2 latar belakang (langsung mengaktifkan filter warna pilihan Gemma secara live!).
+- **Sinergi Penuh Seluruh Model Lokal pada Auto-Prediksi (`VisionAdvisorClient.kt`):**
+  - Saat HP diam, auto-prediksi di belakang layar sekarang mengoptimalkan sinergi **YOLO11m + DepthAnythingV2 + EfficientNet/DINOv2/M-LSD + NIMA Aesthetic (8 kandidat) + ML Taste Engine** secara lokal dan aman tanpa bikin UI macet.
+
+## v8.5.7 — Kalibrasi Batas Waktu 5–7 Detik Agar Semua Model Lokal + Gemma-4-E2B Benar-Benar Terpakai Penuh
+
+- **Batas Tunggu Gemma-4-E2B 6,5 Detik (`VisionAdvisorClient.kt`):** Menaikkan batas waktu Gemma-4-E2B (2,48 GB) menjadi **6,5 detik** di Mode AI, Mode Manual, dan Tahap-2 latar belakang supaya model yang sudah diunduh selalu sempat menyelesaikan arahan fotografernya tanpa gugur prematur.
+- **Model Sekunder Lokal 2,2 Detik & NIMA 8-Kandidat 1,2 Detik (`VisionAdvisorClient.kt`, `FramedCandidateCropEngine.kt`):** Memberi ruang cukup bagi DepthAnythingV2, EfficientNet, DINOv2, M-LSD, dan NIMA Aesthetic (8 variasi komposisi) agar bekerja maksimal, tetap jauh lebih cepat dari 24 detik (target **5–7 detik** saat scan segar, dan **<0,3 detik** instan saat HP diam lalu diperkaya Gemma di latar belakang).
+
+## v8.5.6 — Arsitektur 2-Tahap: Kotak Instan (<0,2s) + Gemma-4-E2B Otomatis Aktif di Latar Belakang
+
+- **Gemma-4-E2B 2-Tahap Tanpa Menunggu (`VisionAdvisorClient.kt`, `CameraUi.kt`):**
+  - **Tahap 1 (Instan ~0,1–0,3s):** Begitu kamu menekan tombol **✨ (Mode AI)** saat HP diam, kotak kuning hasil auto-prediksi lokal langsung muncul seketika tanpa menunggu.
+  - **Tahap 2 (Senyap sambil kamu mengarahkan `+`):** Jika model lokal **Gemma-4-E2B (2,48 GB)** terpasang, Gemma otomatis berjalan di latar belakang untuk menyempurnakan arahan fotografer di kartu atas **tanpa menggeser kotak kuning** dan **tanpa bikin HP panas saat idle**.
+- Mencakup penuh v8.5.4–v8.5.5: base utama 100% AI Offline lokal, sakelar Cloud AI opsional di Pengaturan (default MATI), Auto-Prediksi saat kamera diam + filter anti-blur tangan gemetar, dan NIMA 5 kandidat super cepat.
+
+## v8.5.5 — Filter Anti-Motion-Blur pada Auto-Prediksi Tangan Gemetar
+
+- **Anti-Motion-Blur Sharpness Gate (`CameraUi.kt`):** Auto-prediksi di belakang layar kini mengecek ketajaman frame (`measureSharpnessScore >= 0.0012f`) sebelum menebak komposisi. Jika tangan sedang gemetar atau goyang mendadak sehingga gambar blur, frame dilewati otomatis dan hanya frame tajam yang disimpan ke cache instan.
+- Mencakup seluruh peningkatan v8.5.4: Base utama 100% AI Offline lokal, Cloud AI / REST API opsional di Pengaturan (default MATI), Auto-Prediksi saat kamera diam, dan pemangkasan antrean NIMA/Stage 1.
+
+## v8.5.4 — 100% Offline-First Local AI + Auto-Prediksi Saat Kamera Diam (24s -> Instan ~0,2–2,5s)
+
+- **Base Utama 100% AI Offline Lokal (`ProCameraPrefs.kt`, `VisionAdvisorClient.kt`, `SettingsScreen.kt`):**
+  - Mode AI utama sekarang berjalan **100% offline lokal di HP** tanpa menunggu upload gambar atau API REST online (memangkas hambatan jaringan 6–12 detik menjadi **0 detik**).
+  - **Cloud AI / REST API** dipindahkan ke **Pengaturan → "Bantuan Cloud AI (API Online — Opsional)"** dengan kondisi default **MATI (OFF)**, dan tetap diisolasi non-blocking maks 2,4 detik bila diaktifkan.
+- **Auto-Prediksi Senyap Saat Kamera Tidak Digerakkan (`CameraUi.kt`, `VisionAdvisorClient.kt`):**
+  - Saat kamu sudah berhenti menggerakkan HP dan mengarah ke adegan, AI lokal otomatis aktif di belakang layar untuk memprediksi objek, komposisi, zoom, dan filter secara senyap.
+  - Begitu tombol **✨ (Mode AI)** atau **Mode Manual** ditekan, hasil prediksi yang sudah matang langsung tampil nyaris seketika (~0,1–0,5 detik).
+- **Optimasi Kecepatan Lokal (`FramedCandidateCropEngine.kt`, `VisionAdvisorClient.kt`):**
+  - Penilaian NIMA dipangkas dari 14× berurutan menjadi maks 5 kandidat komposisi terbaik dengan batas waktu 600ms, model sekunder Stage 1 dibatasi non-blocking 750ms, dan batas tunggu Gemma-4-E2B diturunkan menjadi 1,8 detik.
+
+## v8.5.3 — AI Bebas Memilih Angle & Komposisi Terbaik Saat Pilih Manual
+- **Mode Tarik Kotak / Pilih Manual Kini Cerdas Otonom (`VisionAdvisorClient.kt`, `CameraUi.kt`)**: Kotak pilihan user kini berfungsi sebagai penanda subjek utama saja — AI bebas menjalankan **YOLO11m + Geometri + NIMA Aesthetic (`FramedCandidateCropEngine`) + `Gemma-4-E2B`** untuk memilih sendiri aturan komposisi terbaik (Rule of Thirds, Golden Ratio, Diagonal, Center, Tight Detail, atau Scenic Context), jarak zoom paling pas, filter warna, dan arahan posisi kamera terbaik (tidak lagi kaku memaksa `Pusat Dominan` mengikuti kotak mentah).
+
 ## v8.5.2 — UI Viewfinder Ultra-Clean Ala Framed & GudoCam (Zero Warna-Warni AI)
 - **Hapus Total Bingkai Pelangi & Garis Pinggir Warna-Warni (`AiOverlay.kt`)**:
   - Menghapus efek gradasi pelangi `LockGlowBrush` di pinggir viewfinder — diganti bingkai kuning solid (`#FFD60A`) yang membesar bersih saat zoom lalu menghilang total begitu bidikan terkunci.

@@ -14,6 +14,7 @@ object ProCameraPrefs {
     private const val PREFS_NAME = "terasframe_pro_prefs"
     private const val KEY_DUAL_SAVE_AI_CROP = "dual_save_ai_crop"
     private const val KEY_AUTO_FORCE_STOP = "auto_force_stop_on_close"
+    private const val KEY_CLOUD_AI_ASSIST = "cloud_ai_assist_optional"
 
     @Volatile
     var suppressAutoKillForSystemPicker: Boolean = false
@@ -25,6 +26,26 @@ object ProCameraPrefs {
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .getBoolean(KEY_AUTO_FORCE_STOP, true)
         }.getOrDefault(true)
+    }
+
+    fun isCloudAiAssistEnabled(context: Context?): Boolean {
+        if (context == null) return false
+        return runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_CLOUD_AI_ASSIST, false)
+        }.getOrDefault(false)
+    }
+
+    fun setCloudAiAssistEnabled(context: Context?, enabled: Boolean) {
+        if (context == null) return
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_CLOUD_AI_ASSIST, enabled)
+                .apply()
+        }
     }
 
     fun setAutoForceStopEnabled(context: Context?, enabled: Boolean) {

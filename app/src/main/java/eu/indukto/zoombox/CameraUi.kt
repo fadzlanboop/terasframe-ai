@@ -2519,7 +2519,9 @@ fun CameraActiveScreen(
             maxEdge = hardwareProfile.aiUploadMaxEdge,
             jpegQuality = hardwareProfile.aiUploadJpegQuality
         )
-        VisionAdvisorClient.prewarmConnections()
+        if (eu.indukto.zoombox.ai.ProCameraPrefs.isCloudAiAssistEnabled(aiContext)) {
+            VisionAdvisorClient.prewarmConnections()
+        }
     }
     // Full-screen white illumination for the front camera. One state gates
     // the shutter and shows the overlay.
@@ -3242,6 +3244,52 @@ fun CameraActiveScreen(
                                     }
                                 } else {
                                     applyInitialFramingOnMain(framing)
+                                    // v8.5.6 Stage-2 Silent Background Gemma-4-E2B Coaching:
+                                    // Yellow box is ALREADY on screen (<0.2s from predictive cache);
+                                    // while user aligns '+' into the box, Gemma-4-E2B quietly upgrades the coaching tip!
+                                    if (!framing.sourceMode.contains("VLM", ignoreCase = true) &&
+                                        eu.indukto.zoombox.ai.OfflineVlmDirectorEngine.isModelReady(aiContext)
+                                    ) {
+                                        val stage2Bmp = runCatching { snap.copy(android.graphics.Bitmap.Config.ARGB_8888, false) }.getOrNull()
+                                        if (stage2Bmp != null) {
+                                            aiScope.launch {
+                                                try {
+                                                    val vlmAdvice = VisionAdvisorClient.requestBackgroundVlmAdvice(
+                                                        bitmap = stage2Bmp,
+                                                        context = aiContext,
+                                                        isIndonesian = isId,
+                                                        subjectHint = framing.subject,
+                                                        anchorPitch = snapPitch
+                                                    )
+                                                    if (vlmAdvice != null) {
+                                                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                                            val cur = aiFramingState.result
+                                                            if (aiScanSeqRef.get() == myScanSeq &&
+                                                                cur != null &&
+                                                                aiFramingState.stage != AiFlowStage.IDLE
+                                                            ) {
+                                                                val enriched = VisionAdvisorClient.applyVlmDirectorAdvice(
+                                                                    base = cur,
+                                                                    advice = vlmAdvice,
+                                                                    isIndonesian = isId,
+                                                                    preserveBoxPosition = true
+                                                                )
+                                                                aiFramingState = aiFramingState.copy(result = enriched)
+                                                                if (aiFramingState.autoFilterMode != AutoFilterMode.OFF &&
+                                                                    !vlmAdvice.recommendedLookId.isNullOrBlank() &&
+                                                                    viewModel.activeLookId.value != vlmAdvice.recommendedLookId
+                                                                ) {
+                                                                    runCatching { viewModel.setLook(vlmAdvice.recommendedLookId) }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                } finally {
+                                                    runCatching { if (!stage2Bmp.isRecycled) stage2Bmp.recycle() }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             },
                             onFailure = {
@@ -3548,6 +3596,25 @@ fun CameraActiveScreen(
                             VisionAdvisorClient.measureAverageLuma(snap)
                         }
                         liveAmbientLuma = luma
+                        // v8.5.5 Auto-Predict Behind The Scenes When Camera Is Held Steady + Anti-Motion-Blur Gate:
+                        // Skips motion-blurred frames from shaky hands so background prediction only locks onto sharp frames!
+                        if (!captureInFlight && !screenFlashActive && aiFramingState.stage == AiFlowStage.IDLE && !cameraAimChanged) {
+                            val predSharpness = withContext(Dispatchers.Default) {
+                                VisionAdvisorClient.measureSharpnessScore(snap)
+                            }
+                            if (predSharpness >= 0.0012f) {
+                                val isIdPred = AppLanguage.getCurrent(aiContext) == AppLanguage.INDONESIAN
+                                VisionAdvisorClient.prewarmAndPredictOffline(
+                                    bitmap = snap,
+                                    context = aiContext,
+                                    currentZoom = viewModel.digitalZoomRatio.value,
+                                    anchorYaw = curLvl.yawDegrees,
+                                    anchorPitch = curLvl.pitchDegrees,
+                                    orientationSnapDeg = curLvl.orientationSnapDeg,
+                                    isIndonesian = isIdPred
+                                )
+                            }
+                        }
                         if (aiFramingState.liveScoutEnabled && aiFramingState.stage == AiFlowStage.IDLE) {
                             val isIdScout = AppLanguage.getCurrent(aiContext) == AppLanguage.INDONESIAN
                             val sharpness = withContext(Dispatchers.Default) {
@@ -4253,8 +4320,8 @@ fun CameraActiveScreen(
                         isIndonesian = isId
                     )
                     if (snap != null) {
-                        // v7.3.0 Always initialize tracker on the actual drawnBox (user's chosen object)
-                        runCatching { subjectTracker.initialize(snap, drawnBox.clamped()) }
+                        // v8.5.3 Track AI's optimal chosen framing box around the user's selected subject
+                        runCatching { subjectTracker.initialize(snap, lensEnhancedManual.activeAngle.box.clamped()) }
                     }
                     // v7.0.0 Record supervised manual box correction into On-Device ML Taste Engine
                     OnDeviceMlTasteEngine.recordManualBoxDrawn(
@@ -4276,10 +4343,10 @@ fun CameraActiveScreen(
                         error = null,
                         showBoxOverlay = true,
                         tappedPoint = null,
-                        trackedCenterX = drawnBox.centerX,
-                        trackedCenterY = drawnBox.centerY,
-                        trackedWidth = drawnBox.width,
-                        trackedHeight = drawnBox.height
+                        trackedCenterX = lensEnhancedManual.activeAngle.box.centerX,
+                        trackedCenterY = lensEnhancedManual.activeAngle.box.centerY,
+                        trackedWidth = lensEnhancedManual.activeAngle.box.width,
+                        trackedHeight = lensEnhancedManual.activeAngle.box.height
                     )
                 }
             }

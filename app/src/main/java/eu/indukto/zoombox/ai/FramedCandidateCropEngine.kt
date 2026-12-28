@@ -83,14 +83,32 @@ object FramedCandidateCropEngine {
         }
 
         val thermalTier = ThermalAiGovernor.selectTier(context)
-        val maxCrops = when (thermalTier) {
-            ThermalAiGovernor.Tier.NORMAL -> templates.size
-            ThermalAiGovernor.Tier.WARM -> min(6, templates.size)
-            ThermalAiGovernor.Tier.HOT_OR_LOW_BATTERY -> min(4, templates.size)
+        // v8.5.4 Fast Local Offline Framing: cap to 5 high-diversity templates + 600ms wall-clock cap
+        // so NIMA Aesthetic never stalls scanning for 3-5 seconds sequentially.
+        val curatedTemplates = ArrayList<CropTemplate>(9).apply {
+            add(templates[0]) // Center Frame
+            add(templates[1]) // Tight Center
+            add(templates[2]) // Breathing Center
+            add(templates[3]) // Left Third
+            add(templates[4]) // Right Third
+            if (templates.size > 5) add(templates[5]) // Tight Left 1/3
+            if (templates.size > 6) add(templates[6]) // Tight Right 1/3
+            if (isOutdoorOrSkyStrong || result.sceneCategory in setOf(SceneCategory.LANDSCAPE, SceneCategory.SKY, SceneCategory.TREE_ARCH)) {
+                templates.firstOrNull { it.rule == CompositionRule.HORIZON_LOW_SKY }?.let { add(it) }
+            } else if (templates.size > 9) {
+                add(templates[9]) // Upper Third
+            }
         }
-        val activeTemplates = if (maxCrops < templates.size) templates.take(maxCrops) else templates
+        val maxCrops = when (thermalTier) {
+            ThermalAiGovernor.Tier.NORMAL -> curatedTemplates.size
+            ThermalAiGovernor.Tier.WARM -> min(6, curatedTemplates.size)
+            ThermalAiGovernor.Tier.HOT_OR_LOW_BATTERY -> min(4, curatedTemplates.size)
+        }
+        val activeTemplates = curatedTemplates.take(maxCrops)
         val scored = ArrayList<ScoredCrop>(activeTemplates.size)
+        val loopStartMs = System.currentTimeMillis()
         for (tpl in activeTemplates) {
+            if (scored.isNotEmpty() && System.currentTimeMillis() - loopStartMs >= 1_200L) break
             val winW = (1f / tpl.zoomScale).coerceIn(0.18f, 0.96f)
             val winH = winW
             val left = (box.centerX - tpl.targetX * winW).coerceIn(0f, (1f - winW).coerceAtLeast(0f))

@@ -951,6 +951,40 @@ private fun SettingsContent(
                             },
                             colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
                         )
+                        CardDivider()
+                        var cloudAiAssist by remember {
+                            mutableStateOf(eu.indukto.zoombox.ai.ProCameraPrefs.isCloudAiAssistEnabled(context))
+                        }
+                        ListItem(
+                            headlineContent = {
+                                Text(
+                                    if (isIndonesian) "Bantuan Cloud AI (API Online — Opsional)"
+                                    else "Cloud AI Assist (Online API — Optional)",
+                                    style = MaterialTheme.typography.bodyLarge
+                                )
+                            },
+                            supportingContent = {
+                                Text(
+                                    if (isIndonesian) {
+                                        "Base utama berjalan 100% AI Offline lokal di HP (cepat & tanpa internet). Aktifkan hanya jika ingin tambahan analisis Cloud AI via REST API online."
+                                    } else {
+                                        "Primary engine runs 100% local offline AI on-device (fastest, no internet). Enable only if you want optional online REST API Cloud AI refinement."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            },
+                            trailingContent = {
+                                Switch(
+                                    checked = cloudAiAssist,
+                                    onCheckedChange = { enabled ->
+                                        cloudAiAssist = enabled
+                                        eu.indukto.zoombox.ai.ProCameraPrefs.setCloudAiAssistEnabled(context, enabled)
+                                    }
+                                )
+                            },
+                            colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+                        )
                     }
                 }
 
