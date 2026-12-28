@@ -240,7 +240,7 @@ object PhotoRenderQueueManager {
         }
     }
 
-    private fun executeRenderJob(context: Context, job: PendingRenderJob): Boolean {
+    private suspend fun executeRenderJob(context: Context, job: PendingRenderJob): Boolean {
         val tStart = System.currentTimeMillis()
         val srcFile = File(job.srcPath)
         if (!srcFile.exists()) return false
