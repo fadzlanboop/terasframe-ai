@@ -58,3 +58,7 @@
 # Keep LiteRT-LM (On-Device SmolVLM2-500M) JNI & Kotlin API in minified release builds
 -keep class com.google.ai.edge.litertlm.** { *; }
 -dontwarn com.google.ai.edge.litertlm.**
+
+# Keep ONNX Runtime Android JNI classes (RealPLKSR 4x)
+-keep class ai.onnxruntime.** { *; }
+-dontwarn ai.onnxruntime.**

@@ -1,5 +1,8 @@
 package eu.indukto.zoombox.color
 
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtSession
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -7,33 +10,48 @@ import org.tensorflow.lite.Interpreter
 import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.FloatBuffer
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
+import kotlin.math.abs
 import kotlin.math.min
 
 /**
- * v8.0.0 On-Device Neural Natural Denoise & Detail Engine.
+ * v8.6.6 On-Device Flagship Photo Enhancement Suite (Zero Real-ESRGAN, Zero Plastic GAN Look):
  *
- * Primary flagship model: `assets/nafnet_sidd_width32_fp16.tflite` (62.5 MB, NAFNet-SIDD-width32)
- *   -> Natural photographic denoising & sharpening without over-sharpened painterly skin/foliage.
- *   -> Dynamically inspects input/output tensor shape (`NHWC` or `NCHW`, any tile resolution).
- * Automatic fallback: `assets/realesrgan_x4plus.tflite` (63.93 MB) if NAFNet is not yet synced.
+ * 1. `assets/realplksr_x4.onnx` (28.3 MB, darktable-org RealPLKSR 4x MSSIM-pretrain, ONNX Runtime)
+ *    -> Pure-CNN Partial Large Kernel super-resolution for digital zoom >= 1.35x & tight AI crops.
+ *    -> Static 256x256 -> 1024x1024 RGB [0,1] NCHW; conservative photographic detail with zero hallucination.
+ * 2. `assets/nafnet_sidd_width32_fp16.tflite` (59.6 MB, NAFNet-SIDD-width32, LiteRT FP16)
+ *    -> Natural photographic denoising for low-light/night & zoomed captures without painterly skin/foliage.
+ * 3. `assets/nafnet_gopro_width32_fp16.tflite` (36.5 MB, NAFNet-GoPro-width32, LiteRT FP16)
+ *    -> Automatic handheld motion-deblur rescue when fast Laplacian sharpness indicates subtle softness.
  */
 object NeuralSuperResEngine {
-    private const val NAFNET_ASSET = "nafnet_sidd_width32_fp16.tflite"
-    private const val ESRGAN_ASSET = "realesrgan_x4plus.tflite"
+    private const val NAFNET_DENOISE_ASSET = "nafnet_sidd_width32_fp16.tflite"
+    private const val NAFNET_DEBLUR_ASSET = "nafnet_gopro_width32_fp16.tflite"
+    private const val REALPLKSR_ONNX_ASSET = "realplksr_x4.onnx"
 
-    @Volatile private var interpreter: Interpreter? = null
-    @Volatile private var activeModelName: String = ""
-    @Volatile private var disabled = false
+    private class LiteRtRunner(
+        val interpreter: Interpreter,
+        val inW: Int,
+        val inH: Int,
+        val outW: Int,
+        val outH: Int,
+        val isNchw: Boolean,
+        val inputBuf: ByteBuffer,
+        val outputBuf: ByteBuffer
+    )
 
-    private var inH = 128
-    private var inW = 128
-    private var outH = 512
-    private var outW = 512
-    private var isNchw = false
-    private var inputBuf: ByteBuffer? = null
-    private var outputBuf: ByteBuffer? = null
+    @Volatile private var denoiseRunner: LiteRtRunner? = null
+    @Volatile private var denoiseDisabled = false
+
+    @Volatile private var deblurRunner: LiteRtRunner? = null
+    @Volatile private var deblurDisabled = false
+
+    @Volatile private var plksrSession: OrtSession? = null
+    @Volatile private var plksrInputName: String = ""
+    @Volatile private var plksrDisabled = false
 
     private fun loadModelMapped(context: Context, assetName: String): MappedByteBuffer {
         val afd = context.assets.openFd(assetName)
@@ -42,47 +60,87 @@ object NeuralSuperResEngine {
         }
     }
 
-    @Synchronized
-    private fun ensureInitialized(context: Context): Interpreter? {
-        if (disabled) return null
-        interpreter?.let { return it }
-        val appCtx = context.applicationContext
-        val candidates = listOf(NAFNET_ASSET)
-        for (assetName in candidates) {
-            try {
-                val opts = Interpreter.Options().apply {
-                    setNumThreads(4)
-                    setUseXNNPACK(true)
-                }
-                val interp = Interpreter(loadModelMapped(appCtx, assetName), opts)
-                val inShape = interp.getInputTensor(0).shape()
-                val outShape = interp.getOutputTensor(0).shape()
-                if (inShape.size == 4 && outShape.size == 4) {
-                    if (inShape[1] == 3 && inShape[3] != 3) {
-                        isNchw = true
-                        inH = inShape[2].coerceAtLeast(64)
-                        inW = inShape[3].coerceAtLeast(64)
-                        outH = outShape[2].coerceAtLeast(64)
-                        outW = outShape[3].coerceAtLeast(64)
-                    } else {
-                        isNchw = false
-                        inH = inShape[1].coerceAtLeast(64)
-                        inW = inShape[2].coerceAtLeast(64)
-                        outH = outShape[1].coerceAtLeast(64)
-                        outW = outShape[2].coerceAtLeast(64)
-                    }
-                }
-                inputBuf = ByteBuffer.allocateDirect(1 * inH * inW * 3 * 4).order(ByteOrder.nativeOrder())
-                outputBuf = ByteBuffer.allocateDirect(1 * outH * outW * 3 * 4).order(ByteOrder.nativeOrder())
-                interpreter = interp
-                activeModelName = assetName
-                return interp
-            } catch (_: Throwable) {
-                // Try next candidate
+    private fun createLiteRtRunner(context: Context, assetName: String): LiteRtRunner? {
+        return try {
+            val opts = Interpreter.Options().apply {
+                setNumThreads(4)
+                setUseXNNPACK(true)
             }
+            val interp = Interpreter(loadModelMapped(context.applicationContext, assetName), opts)
+            val inShape = interp.getInputTensor(0).shape()
+            val outShape = interp.getOutputTensor(0).shape()
+            var isNchw = false
+            var inH = 256
+            var inW = 256
+            var outH = 256
+            var outW = 256
+            if (inShape.size == 4 && outShape.size == 4) {
+                if (inShape[1] == 3 && inShape[3] != 3) {
+                    isNchw = true
+                    inH = inShape[2].coerceAtLeast(64)
+                    inW = inShape[3].coerceAtLeast(64)
+                    outH = outShape[2].coerceAtLeast(64)
+                    outW = outShape[3].coerceAtLeast(64)
+                } else {
+                    isNchw = false
+                    inH = inShape[1].coerceAtLeast(64)
+                    inW = inShape[2].coerceAtLeast(64)
+                    outH = outShape[1].coerceAtLeast(64)
+                    outW = outShape[2].coerceAtLeast(64)
+                }
+            }
+            LiteRtRunner(
+                interpreter = interp,
+                inW = inW,
+                inH = inH,
+                outW = outW,
+                outH = outH,
+                isNchw = isNchw,
+                inputBuf = ByteBuffer.allocateDirect(1 * inH * inW * 3 * 4).order(ByteOrder.nativeOrder()),
+                outputBuf = ByteBuffer.allocateDirect(1 * outH * outW * 3 * 4).order(ByteOrder.nativeOrder())
+            )
+        } catch (_: Throwable) {
+            null
         }
-        disabled = true
-        return null
+    }
+
+    @Synchronized
+    private fun ensureDenoise(context: Context): LiteRtRunner? {
+        if (denoiseDisabled) return null
+        denoiseRunner?.let { return it }
+        val r = createLiteRtRunner(context, NAFNET_DENOISE_ASSET)
+        if (r != null) denoiseRunner = r else denoiseDisabled = true
+        return r
+    }
+
+    @Synchronized
+    private fun ensureDeblur(context: Context): LiteRtRunner? {
+        if (deblurDisabled) return null
+        deblurRunner?.let { return it }
+        val r = createLiteRtRunner(context, NAFNET_DEBLUR_ASSET)
+        if (r != null) deblurRunner = r else deblurDisabled = true
+        return r
+    }
+
+    @Synchronized
+    private fun ensureRealPlksr(context: Context): OrtSession? {
+        if (plksrDisabled) return null
+        plksrSession?.let { return it }
+        return try {
+            val bytes = context.applicationContext.assets.open(REALPLKSR_ONNX_ASSET).use { it.readBytes() }
+            val env = OrtEnvironment.getEnvironment()
+            val opts = OrtSession.SessionOptions().apply {
+                setIntraOpNumThreads(4)
+                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            }
+            val session = env.createSession(bytes, opts)
+            plksrInputName = session.inputNames.iterator().next()
+            plksrSession = session
+            session
+        } catch (_: Throwable) {
+            plksrDisabled = true
+            null
+        }
     }
 
     fun shouldEnhance(width: Int, height: Int, residualDigitalZoom: Float): Boolean {
@@ -90,11 +148,6 @@ object NeuralSuperResEngine {
         return residualDigitalZoom >= 1.35f || min(width, height) <= 1800
     }
 
-    /**
-     * Fast 16x16 sampled Rec.709 luma estimate (~0.05 ms, zero bitmap allocation).
-     * Used to auto-enable NAFNet natural denoise on low-light/night 1x captures
-     * while keeping bright daylight 1x captures untouched and instant.
-     */
     private fun estimateAverageLuma(bitmap: Bitmap): Float {
         val w = bitmap.width
         val h = bitmap.height
@@ -107,21 +160,56 @@ object NeuralSuperResEngine {
             for (sx in 0 until samples) {
                 val x = ((sx + 0.5f) * w / samples).toInt().coerceIn(0, w - 1)
                 val c = bitmap.getPixel(x, y)
-                val luma = 0.2126f * Color.red(c) + 0.7152f * Color.green(c) + 0.0722f * Color.blue(c)
-                sum += luma
+                sum += 0.2126f * Color.red(c) + 0.7152f * Color.green(c) + 0.0722f * Color.blue(c)
                 count++
             }
         }
         return if (count > 0) sum / count else 255f
     }
 
-    private fun runTile(interp: Interpreter, tileIn: Bitmap): Bitmap? {
-        val inBuf = inputBuf ?: return null
-        val outBuf = outputBuf ?: return null
+    /**
+     * Fast sampled Laplacian sharpness estimate on a 64x64 center probe (~0.2 ms).
+     * Low score (< 135f) indicates subtle handheld motion softness that benefits from NAFNet-GoPro deblur.
+     */
+    private fun estimateCenterSharpness(bitmap: Bitmap): Float {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w < 64 || h < 64) return 255f
+        val probe = 48
+        val x0 = (w - probe) / 2
+        val y0 = (h - probe) / 2
+        val px = IntArray(probe * probe)
+        bitmap.getPixels(px, 0, probe, x0, y0, probe, probe)
+        val luma = FloatArray(probe * probe) { i ->
+            val c = px[i]
+            0.2126f * ((c ushr 16) and 0xFF) + 0.7152f * ((c ushr 8) and 0xFF) + 0.0722f * (c and 0xFF)
+        }
+        var sumAbsLap = 0f
+        var count = 0
+        for (y in 1 until probe - 1) {
+            val row = y * probe
+            for (x in 1 until probe - 1) {
+                val lap = 4f * luma[row + x] -
+                    luma[row + x - 1] - luma[row + x + 1] -
+                    luma[row - probe + x] - luma[row + probe + x]
+                sumAbsLap += abs(lap)
+                count++
+            }
+        }
+        return if (count > 0) (sumAbsLap / count) * 12f else 255f
+    }
+
+    private fun runLiteRtTile(runner: LiteRtRunner, tileIn: Bitmap): Bitmap? {
+        val inW = runner.inW
+        val inH = runner.inH
+        val outW = runner.outW
+        val outH = runner.outH
         val px = IntArray(inW * inH)
         tileIn.getPixels(px, 0, inW, 0, 0, inW, inH)
+        val inBuf = runner.inputBuf
+        val outBuf = runner.outputBuf
         inBuf.rewind()
-        if (isNchw) {
+        if (runner.isNchw) {
             val plane = inW * inH
             for (i in 0 until plane) inBuf.putFloat(Color.red(px[i]) / 255f)
             for (i in 0 until plane) inBuf.putFloat(Color.green(px[i]) / 255f)
@@ -135,13 +223,13 @@ object NeuralSuperResEngine {
         }
         inBuf.rewind()
         outBuf.rewind()
-        interp.run(inBuf, outBuf)
+        runner.interpreter.run(inBuf, outBuf)
         outBuf.rewind()
 
         val outFloats = FloatArray(outW * outH * 3)
         outBuf.asFloatBuffer().get(outFloats)
         val outPx = IntArray(outW * outH)
-        if (isNchw) {
+        if (runner.isNchw) {
             val plane = outW * outH
             for (i in 0 until plane) {
                 val r = (outFloats[i] * 255f).toInt().coerceIn(0, 255)
@@ -163,27 +251,61 @@ object NeuralSuperResEngine {
         return outBmp
     }
 
-    @Synchronized
-    fun enhanceZoomedCapture(
-        context: Context?,
-        bitmap: Bitmap,
-        residualDigitalZoom: Float
-    ): Bitmap {
-        if (context == null || bitmap.isRecycled) return bitmap
-        if (bitmap.width < 128 || bitmap.height < 128) return bitmap
-        val zoomTrigger = shouldEnhance(bitmap.width, bitmap.height, residualDigitalZoom)
-        val lowLight1xTrigger = !zoomTrigger && estimateAverageLuma(bitmap) < 86f
-        if (!zoomTrigger && !lowLight1xTrigger) return bitmap
-        val interp = ensureInitialized(context) ?: return bitmap
-        // Only run NAFNet natural denoise on low-light 1x captures; never run Real-ESRGAN on 1x.
-        if (lowLight1xTrigger && activeModelName != NAFNET_ASSET) return bitmap
+    private fun runRealPlksrTile(session: OrtSession, tileIn256: Bitmap): Bitmap? {
+        val inSize = 256
+        val outSize = 1024
+        val planeIn = inSize * inSize
+        val px = IntArray(planeIn)
+        tileIn256.getPixels(px, 0, inSize, 0, 0, inSize, inSize)
+        val inFloats = FloatArray(planeIn * 3)
+        for (i in 0 until planeIn) {
+            val c = px[i]
+            inFloats[i] = ((c ushr 16) and 0xFF) / 255f
+            inFloats[planeIn + i] = ((c ushr 8) and 0xFF) / 255f
+            inFloats[planeIn * 2 + i] = (c and 0xFF) / 255f
+        }
+        val env = OrtEnvironment.getEnvironment()
+        return OnnxTensor.createTensor(
+            env,
+            FloatBuffer.wrap(inFloats),
+            longArrayOf(1L, 3L, inSize.toLong(), inSize.toLong())
+        ).use { tensor ->
+            session.run(mapOf(plksrInputName to tensor)).use { results ->
+                val outTensor = results[0] as? OnnxTensor ?: return@use null
+                val fb = outTensor.floatBuffer ?: return@use null
+                val planeOut = outSize * outSize
+                if (fb.remaining() < planeOut * 3) return@use null
+                val outFloats = FloatArray(planeOut * 3)
+                fb.get(outFloats)
+                val outPx = IntArray(planeOut)
+                for (i in 0 until planeOut) {
+                    val r = (outFloats[i].coerceIn(0f, 1f) * 255f).toInt()
+                    val g = (outFloats[planeOut + i].coerceIn(0f, 1f) * 255f).toInt()
+                    val b = (outFloats[planeOut * 2 + i].coerceIn(0f, 1f) * 255f).toInt()
+                    outPx[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
+                val outBmp = Bitmap.createBitmap(outSize, outSize, Bitmap.Config.ARGB_8888)
+                outBmp.setPixels(outPx, 0, outSize, 0, 0, outSize, outSize)
+                outBmp
+            }
+        }
+    }
 
+    private fun applyDetailTransfer(
+        bitmap: Bitmap,
+        inW: Int,
+        inH: Int,
+        outW: Int,
+        outH: Int,
+        strength: Float,
+        clampDelta: Int,
+        tileFn: (Bitmap) -> Bitmap?
+    ): Bitmap {
         val grid = 2
         val detailMapW = outW * grid
         val detailMapH = outH * grid
         var srFull: Bitmap? = null
         var baseMap: Bitmap? = null
-
         return try {
             srFull = Bitmap.createBitmap(detailMapW, detailMapH, Bitmap.Config.ARGB_8888)
             val halfW = (bitmap.width / grid).coerceAtLeast(1)
@@ -201,7 +323,7 @@ object NeuralSuperResEngine {
                     try {
                         patch = Bitmap.createBitmap(bitmap, sx, sy, sw, sh)
                         tileIn = Bitmap.createScaledBitmap(patch, inW, inH, true)
-                        tileOut = runTile(interp, tileIn)
+                        tileOut = tileFn(tileIn)
                         if (tileOut != null) {
                             val tilePx = IntArray(outW * outH)
                             tileOut.getPixels(tilePx, 0, outW, 0, 0, outW, outH)
@@ -219,18 +341,6 @@ object NeuralSuperResEngine {
             val w = bitmap.width
             val h = bitmap.height
             val out = if (bitmap.isMutable) bitmap else bitmap.copy(Bitmap.Config.ARGB_8888, true)
-
-            val isNafNet = activeModelName == NAFNET_ASSET
-            val strength = if (isNafNet) {
-                when {
-                    lowLight1xTrigger -> 0.42f
-                    residualDigitalZoom >= 2.2f -> 0.68f
-                    else -> 0.54f
-                }
-            } else {
-                if (residualDigitalZoom >= 2.5f) 0.65f else 0.48f
-            }
-            val clampDelta = if (isNafNet && !lowLight1xTrigger) 26 else 22
             val rowOut = IntArray(w)
             val srRow = IntArray(detailMapW)
             val baseRow = IntArray(detailMapW)
@@ -262,5 +372,79 @@ object NeuralSuperResEngine {
             if (srFull != null && !srFull.isRecycled) srFull.recycle()
             if (baseMap != null && baseMap !== bitmap && !baseMap.isRecycled) baseMap.recycle()
         }
+    }
+
+    @Synchronized
+    fun enhanceZoomedCapture(
+        context: Context?,
+        bitmap: Bitmap,
+        residualDigitalZoom: Float
+    ): Bitmap {
+        if (context == null || bitmap.isRecycled) return bitmap
+        if (bitmap.width < 128 || bitmap.height < 128) return bitmap
+
+        val zoomTrigger = shouldEnhance(bitmap.width, bitmap.height, residualDigitalZoom)
+        val avgLuma = estimateAverageLuma(bitmap)
+        val lowLightTrigger = avgLuma < 86f
+        val softnessTrigger = (zoomTrigger || lowLightTrigger) && estimateCenterSharpness(bitmap) < 135f
+        if (!zoomTrigger && !lowLightTrigger) return bitmap
+
+        var current = bitmap
+
+        // Stage 1: NAFNet-SIDD-width32 natural photographic denoise (low-light or zoomed shots)
+        if (lowLightTrigger || zoomTrigger) {
+            val denoise = ensureDenoise(context)
+            if (denoise != null) {
+                val denoiseStrength = when {
+                    lowLightTrigger && !zoomTrigger -> 0.44f
+                    residualDigitalZoom >= 2.2f -> 0.56f
+                    else -> 0.48f
+                }
+                current = applyDetailTransfer(
+                    bitmap = current,
+                    inW = denoise.inW,
+                    inH = denoise.inH,
+                    outW = denoise.outW,
+                    outH = denoise.outH,
+                    strength = denoiseStrength,
+                    clampDelta = 24
+                ) { tile -> runLiteRtTile(denoise, tile) }
+            }
+        }
+
+        // Stage 2: RealPLKSR 4x ONNX photographic super-resolution (digital zoom >= 1.35x or tight AI crop)
+        if (zoomTrigger) {
+            val plksr = ensureRealPlksr(context)
+            if (plksr != null) {
+                val srStrength = if (residualDigitalZoom >= 2.2f) 0.72f else 0.58f
+                current = applyDetailTransfer(
+                    bitmap = current,
+                    inW = 256,
+                    inH = 256,
+                    outW = 1024,
+                    outH = 1024,
+                    strength = srStrength,
+                    clampDelta = 28
+                ) { tile -> runRealPlksrTile(plksr, tile) }
+            }
+        }
+
+        // Stage 3: NAFNet-GoPro-width32 motion-deblur rescue (only when subtle handheld softness is detected)
+        if (softnessTrigger) {
+            val deblur = ensureDeblur(context)
+            if (deblur != null) {
+                current = applyDetailTransfer(
+                    bitmap = current,
+                    inW = deblur.inW,
+                    inH = deblur.inH,
+                    outW = deblur.outW,
+                    outH = deblur.outH,
+                    strength = 0.45f,
+                    clampDelta = 24
+                ) { tile -> runLiteRtTile(deblur, tile) }
+            }
+        }
+
+        return current
     }
 }

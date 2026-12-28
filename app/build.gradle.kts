@@ -12,9 +12,9 @@ android {
     applicationId = "com.terasframe.camera"
     minSdk = 29
     targetSdk = 36
-    val appVersionBase = "8.6.5"
+    val appVersionBase = "8.6.6"
     val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
-    versionCode = 80605 + ciRunNumber
+    versionCode = 80606 + ciRunNumber
     versionName = if (ciRunNumber > 0) "$appVersionBase-b$ciRunNumber" else appVersionBase
     ndk {
       // Drop x86/x86_64 PC-emulator binaries while keeping both 64-bit & 32-bit real Android phones
@@ -61,7 +61,7 @@ android {
     buildConfig = true
   }
   androidResources {
-    noCompress += "tflite"
+    noCompress += listOf("tflite", "onnx")
     localeFilters += listOf("en", "in", "id")
   }
   packaging {
@@ -111,6 +111,7 @@ dependencies {
     implementation(libs.mlkit.face.detection)
   implementation(libs.litert)
   implementation(libs.litertlm.android)
+  implementation(libs.onnxruntime.android)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.junit)

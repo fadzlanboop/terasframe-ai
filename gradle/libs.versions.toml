@@ -42,6 +42,7 @@ mlkitObjectDetection = "17.0.2"
 mlkitFaceDetection = "16.1.7"
 litert = "1.4.2"
 litertlm = "0.16.1"
+onnxruntime = "1.20.0"
 
 
 [libraries]
@@ -78,6 +79,7 @@ mlkit-vision-detection = { group = "com.google.mlkit", name = "object-detection"
 mlkit-face-detection = { group = "com.google.mlkit", name = "face-detection", version.ref = "mlkitFaceDetection" }
 litert = { group = "com.google.ai.edge.litert", name = "litert", version.ref = "litert" }
 litertlm-android = { group = "com.google.ai.edge.litertlm", name = "litertlm-android", version.ref = "litertlm" }
+onnxruntime-android = { group = "com.microsoft.onnxruntime", name = "onnxruntime-android", version.ref = "onnxruntime" }
 
 
 [plugins]

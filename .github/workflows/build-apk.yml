@@ -83,6 +83,34 @@ jobs:
           echo "Using secure signing keystore from GitHub Secrets."
           keytool -list -keystore signing/terasframe-release.jks -storepass "$STORE_PASSWORD" -alias "${KEY_ALIAS:-upload}" | grep -E "Alias|SHA-256|SHA256" || true
 
+      - name: Cache Flagship Photo AI Models (NAFNet + RealPLKSR + CPGA-Net)
+        uses: actions/cache@v4
+        with:
+          path: |
+            app/src/main/assets/nafnet_sidd_width32_fp16.tflite
+            app/src/main/assets/nafnet_gopro_width32_fp16.tflite
+            app/src/main/assets/cpga_fp16.tflite
+            app/src/main/assets/realplksr_x4.onnx
+          key: terasframe-photo-models-v866-r1
+
+      - name: Sync Flagship Photo AI Models & Clean Unused Real-ESRGAN
+        run: |
+          mkdir -p app/src/main/assets
+          rm -f app/src/main/assets/realesrgan_x4plus.tflite
+          if [ ! -s app/src/main/assets/nafnet_sidd_width32_fp16.tflite ]; then
+            curl -fSL --retry 3 -o app/src/main/assets/nafnet_sidd_width32_fp16.tflite "https://huggingface.co/litert-community/NAFNet-SIDD-width32-LiteRT/resolve/main/nafnet_sidd_width32_fp16.tflite"
+          fi
+          if [ ! -s app/src/main/assets/nafnet_gopro_width32_fp16.tflite ]; then
+            curl -fSL --retry 3 -o app/src/main/assets/nafnet_gopro_width32_fp16.tflite "https://huggingface.co/litert-community/NAFNet-GoPro-width32-LiteRT/resolve/main/nafnet_fp16.tflite"
+          fi
+          if [ ! -s app/src/main/assets/cpga_fp16.tflite ]; then
+            curl -fSL --retry 3 -o app/src/main/assets/cpga_fp16.tflite "https://huggingface.co/litert-community/CPGA-Net-LowLight-LiteRT/resolve/main/cpga_fp16.tflite"
+          fi
+          if [ ! -s app/src/main/assets/realplksr_x4.onnx ]; then
+            curl -fSL --retry 3 -o app/src/main/assets/realplksr_x4.onnx "https://huggingface.co/darktable-org/upscale-realplksr-onnx/resolve/main/onnx/model_x4.onnx"
+          fi
+          ls -lh app/src/main/assets/*.tflite app/src/main/assets/*.onnx | tail -n 25
+
       - name: Build Optimized Release APK
         env:
           KEYSTORE_PATH: ${{ github.workspace }}/signing/terasframe-release.jks
