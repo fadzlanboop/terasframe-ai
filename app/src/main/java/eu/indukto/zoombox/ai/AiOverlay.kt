@@ -95,6 +95,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ClipOp
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.clipPath
@@ -1037,7 +1038,7 @@ fun AiViewfinderOverlay(
         animationSpec = spring(stiffness = 180f, dampingRatio = 0.88f),
         label = "horizon_roll"
     )
-    val isLevel by remember { derivedStateOf { abs(animatedRollState.value) <= 1.8f } }
+    val isLevel by remember { derivedStateOf { abs(animatedRollState.value) <= 1.5f } }
     val result = aiState.result
 
     // TRUE Object-Anchored 1:1 World-Locked Framed Tracking during ALIGN_CAMERA:
@@ -1053,6 +1054,7 @@ fun AiViewfinderOverlay(
     var userAlignX = 0f
     var userAlignY = 0f
     var alignDist = 1f
+    var alignAngularSpeed = 0f
     var secSubjectIdx = -1
     var secBoxScreenX = 0.5f
     var secBoxScreenY = 0.5f
@@ -1185,6 +1187,7 @@ fun AiViewfinderOverlay(
             floatArrayOf(0f, 0f, 0f, -1f, -1f) // [resX, resY, confirmStreak, lastSeenTx, lastSeenTy]
         }
         val angularSpeedDegPerSec = hypot(levelState.yawRateDegPerSec, levelState.pitchRateDegPerSec)
+        alignAngularSpeed = angularSpeedDegPerSec
         if (angularSpeedDegPerSec > 45f) {
             visResidualState[0] *= 0.92f
             visResidualState[1] *= 0.92f
@@ -1277,32 +1280,30 @@ fun AiViewfinderOverlay(
         }
     }
 
-    // Zoom-aware precision lock tolerance in true 1:1 screen coordinates:
-    // Tight enough to never lock while off-target, smooth enough to lock cleanly when dead-on.
+    // v8.4.3 Strict Center-Aim + Steady-Hand Lock Gate:
+    // Never locks or zooms prematurely while the user is still moving the phone or off-center!
+    // Requires '+' crosshair strictly centered inside lockTolerance AND steady hand (<= 14 deg/s).
     val activeZoomForLock = (result?.suggestedZoom ?: 1.5f).coerceIn(1.15f, 3.2f)
-    val lockTolerance = (0.056f / activeZoomForLock).coerceIn(0.030f, 0.048f)
+    val lockTolerance = (0.044f / activeZoomForLock).coerceIn(0.024f, 0.036f)
+    val isHandSteady = alignAngularSpeed <= 14.0f
     val isInsideTarget = aiState.stage == AiFlowStage.ALIGN_CAMERA &&
+        levelState.hasSensor &&
         !isPrimaryOffScreen &&
-        (alignDist <= lockTolerance || primaryCrosshairInsideBox)
+        alignDist <= lockTolerance &&
+        isHandSteady
     // Cyan Box #2 is strictly tap-to-switch: NEVER auto-lock or hijack when '+' passes over it!
     val isInsideSecondary = false
     var hasLockedThisStage by remember(aiState.stage, result) { mutableStateOf(false) }
     val alignEnteredAtMs = remember(aiState.stage, result) { System.currentTimeMillis() }
-    LaunchedEffect(isInsideTarget, hasLockedThisStage, aiState.stage, levelState.hasSensor) {
-        if (aiState.stage == AiFlowStage.ALIGN_CAMERA && !hasLockedThisStage) {
-            if (isInsideTarget) {
-                // Guarantee at least 650ms visible guidance before auto-lock so the user always
-                // sees the Yellow Box and refines their framing angle (no instant frame-1 lock).
-                val elapsed = System.currentTimeMillis() - alignEnteredAtMs
-                val waitMs = maxOf(380L, 650L - elapsed)
-                delay(waitMs)
-                hasLockedThisStage = true
-                onAlignedLock()
-            } else if (!levelState.hasSensor) {
-                delay(900)
-                hasLockedThisStage = true
-                onAlignedLock()
-            }
+    LaunchedEffect(isInsideTarget, hasLockedThisStage, aiState.stage) {
+        if (aiState.stage == AiFlowStage.ALIGN_CAMERA && !hasLockedThisStage && isInsideTarget) {
+            // Require continuous 520ms steady dwell inside center target (and >= 850ms after entering
+            // ALIGN_CAMERA) so the phone NEVER auto-zooms before the user deliberately aims at the box.
+            val elapsed = System.currentTimeMillis() - alignEnteredAtMs
+            val waitMs = maxOf(520L, 850L - elapsed)
+            delay(waitMs)
+            hasLockedThisStage = true
+            onAlignedLock()
         }
     }
 
@@ -2128,6 +2129,17 @@ fun AiViewfinderOverlay(
 
                     // Only draw Yellow Box #1 when on-screen; when off-screen, an Amber Edge Pill guides the user cleanly without colliding with Box #2!
                     if (!isPrimaryOffScreen) {
+                    // Framed-style subtle outer framelines scrim (28% dark outside the subject box)
+                    // Keeps the subject inside crisp & bright across all 360° orientations.
+                    clipRect(
+                        left = topLeft.x,
+                        top = topLeft.y,
+                        right = topLeft.x + boxSize.width,
+                        bottom = topLeft.y + boxSize.height,
+                        clipOp = ClipOp.Difference
+                    ) {
+                        drawRect(color = Color.Black.copy(alpha = 0.28f))
+                    }
                     // Dashed golden guide line connecting AI composition target '+' to the subject frame center
                     if (!isInsideTarget) {
                         drawLine(

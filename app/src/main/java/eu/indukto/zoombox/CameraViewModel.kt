@@ -160,6 +160,9 @@ class CameraViewModel @JvmOverloads constructor(
     val filmStyleScrollIndex: StateFlow<Int> = _filmStyleScrollIndex.asStateFlow()
 
     private val _filmStyleScrollOffset = MutableStateFlow(0)
+
+    @Volatile
+    var activeAiDualCropBox: android.graphics.RectF? = null
     val filmStyleScrollOffset: StateFlow<Int> = _filmStyleScrollOffset.asStateFlow()
 
     private val _previewLensRole = MutableStateFlow(LensRole.PRIMARY)
@@ -2422,11 +2425,59 @@ class CameraViewModel @JvmOverloads constructor(
         if (framedBitmap !== finalBitmap) finalBitmap.recycle()
 
         FileOutputStream(rawFile).use { out -> framedBitmap.compress(Bitmap.CompressFormat.JPEG, 98, out) }
-        framedBitmap.recycle()
 
         val focalDir = rawFile.parentFile
         val focalName = rawFile.nameWithoutExtension
         val focalExt = rawFile.extension
+
+        // Optional Dual-Save (1x Full + NAFNet-refined AI Framed Crop, Framed iOS style)
+        val dualCropBox = activeAiDualCropBox
+        if (eu.indukto.zoombox.ai.ProCameraPrefs.isDualSaveAiCropEnabled(context) &&
+            dualCropBox != null &&
+            residualDigitalZoom < 1.35f &&
+            framedBitmap.width >= 600 &&
+            framedBitmap.height >= 600
+        ) {
+            runCatching {
+                val bw = (dualCropBox.right - dualCropBox.left).coerceIn(0.15f, 0.95f)
+                val bh = (dualCropBox.bottom - dualCropBox.top).coerceIn(0.15f, 0.95f)
+                if (bw < 0.88f || bh < 0.88f) {
+                    // Add 18% aesthetic breathing margin around the AI subject box
+                    val padX = bw * 0.18f
+                    val padY = bh * 0.18f
+                    val leftN = (dualCropBox.left - padX).coerceIn(0f, 0.78f)
+                    val topN = (dualCropBox.top - padY).coerceIn(0f, 0.78f)
+                    val rightN = (dualCropBox.right + padX).coerceIn(leftN + 0.22f, 1f)
+                    val bottomN = (dualCropBox.bottom + padY).coerceIn(topN + 0.22f, 1f)
+                    val cx = (leftN * framedBitmap.width).toInt().coerceIn(0, framedBitmap.width - 240)
+                    val cy = (topN * framedBitmap.height).toInt().coerceIn(0, framedBitmap.height - 240)
+                    val cw = ((rightN - leftN) * framedBitmap.width).toInt().coerceIn(240, framedBitmap.width - cx)
+                    val ch = ((bottomN - topN) * framedBitmap.height).toInt().coerceIn(240, framedBitmap.height - cy)
+                    val rawCrop = Bitmap.createBitmap(framedBitmap, cx, cy, cw, ch)
+                    val refinedCrop = try {
+                        eu.indukto.zoombox.color.NeuralSuperResEngine.enhanceZoomedCapture(
+                            context = context,
+                            bitmap = rawCrop,
+                            residualDigitalZoom = (1f / kotlin.math.max(bw, bh)).coerceIn(1.5f, 3.0f)
+                        )
+                    } catch (_: Throwable) { rawCrop }
+                    if (refinedCrop !== rawCrop) rawCrop.recycle()
+                    val cropFile = File(focalDir, "${focalName}_${captureFocalLength}mm_AI_CROP.$focalExt")
+                    FileOutputStream(cropFile).use { out -> refinedCrop.compress(Bitmap.CompressFormat.JPEG, 96, out) }
+                    refinedCrop.recycle()
+                    runCatching {
+                        val cropExif = ExifInterface(cropFile.absolutePath)
+                        cropExif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+                        cropExif.saveAttributes()
+                    }
+                    photoStore.saveJpeg(cropFile)
+                }
+            }.onFailure { e ->
+                Log.w("CameraViewModel", "Dual-Save AI crop skipped", e)
+            }
+        }
+        framedBitmap.recycle()
+
         val newName = "${focalName}_${captureFocalLength}mm.$focalExt"
         val renamedFile = File(focalDir, newName)
         rawFile.renameTo(renamedFile)

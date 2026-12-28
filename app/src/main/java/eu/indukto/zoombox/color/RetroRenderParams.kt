@@ -255,7 +255,9 @@ fun FilmPreset.toRetroRenderParams(
     grainStrength = defaultGrainStrength,
     grainChroma = defaultGrainChroma,
     grainSize = defaultGrainSize,
-    highlightRolloff = defaultHighlightRolloff,
+    // Automatic iOS-style filmic highlight roll-off (0.28) before 3D LUT on all graded looks;
+    // keeps NORMAL (assetPath blank) untouched as zero-overhead pass-through.
+    highlightRolloff = if (defaultHighlightRolloff > 0f) defaultHighlightRolloff else if (assetPath.isNotBlank()) 0.28f else 0f,
     fade = defaultFade,
     vignette = defaultVignette,
     dust = defaultDust,

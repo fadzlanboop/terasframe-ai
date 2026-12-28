@@ -1,5 +1,6 @@
 package eu.indukto.zoombox
 
+import kotlinx.coroutines.launch
 import androidx.activity.compose.BackHandler
 import android.widget.Toast
 import androidx.compose.foundation.horizontalScroll
@@ -633,9 +634,9 @@ private fun SettingsContent(
                             headlineContent = {
                                 Text(
                                     text = if (isIndonesian) {
-                                        "AI Vision Offline (InternVL3.5-2B · 1.62 GB)"
+                                        "AI Vision Offline (Gemma-4-E2B · 2,48 GB)"
                                     } else {
-                                        "Offline Vision AI (InternVL3.5-2B · 1.62 GB)"
+                                        "Offline Vision AI (Gemma-4-E2B · 2.48 GB)"
                                     },
                                     style = MaterialTheme.typography.bodyLarge,
                                     fontWeight = FontWeight.Medium
@@ -645,9 +646,9 @@ private fun SettingsContent(
                                 Column {
                                     val sub = when (val st = vlmState) {
                                         is OfflineVlmDirectorEngine.VlmDownloadState.NotInstalled -> if (isIndonesian) {
-                                            "Unduh sekali untuk mengaktifkan otak Vision AI multimodal 100% offline."
+                                            "Unduh sekali (GPU Xclipse/Adreno cepat, hemat RAM CPU ~676 MB) untuk Vision AI multimodal 100% offline."
                                         } else {
-                                            "Download once to enable real multimodal Vision AI guidance 100% offline."
+                                            "Download once (fast GPU acceleration, low ~676 MB CPU RAM) for 100% offline multimodal Vision AI."
                                         }
                                         is OfflineVlmDirectorEngine.VlmDownloadState.Downloading -> if (isIndonesian) {
                                             "Mengunduh ${(st.progress * 100).toInt()}% (${st.downloadedMb} / ${st.totalMb} MB)..."
@@ -712,7 +713,7 @@ private fun SettingsContent(
                                     }
                                     is OfflineVlmDirectorEngine.VlmDownloadState.Ready -> {
                                         val readySt = vlmState as OfflineVlmDirectorEngine.VlmDownloadState.Ready
-                                        if (readySt.modelLabel != "InternVL3.5-2B") {
+                                        if (readySt.modelLabel != OfflineVlmDirectorEngine.MODEL_LABEL) {
                                             TextButton(
                                                 onClick = {
                                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -738,6 +739,34 @@ private fun SettingsContent(
                         )
                         CardDivider()
                         val mlBrain by OnDeviceMlTasteEngine.snapshot.collectAsState()
+                        val mlImportScope = androidx.compose.runtime.rememberCoroutineScope()
+                        var isImportingRefs by remember { mutableStateOf(false) }
+                        var refImportMessage by remember { mutableStateOf<String?>(null) }
+                        val refPhotoPicker = androidx.activity.compose.rememberLauncherForActivityResult(
+                            contract = androidx.activity.result.contract.ActivityResultContracts.GetMultipleContents()
+                        ) { uris ->
+                            if (uris.isNotEmpty() && !isImportingRefs) {
+                                isImportingRefs = true
+                                refImportMessage = if (isIndonesian) {
+                                    "Mengekstrak sidik visual DINOv2 (${uris.size.coerceAtMost(20)} foto)..."
+                                } else {
+                                    "Extracting DINOv2 visual embeddings (${uris.size.coerceAtMost(20)} photos)..."
+                                }
+                                mlImportScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                    val count = OnDeviceMlTasteEngine.importReferencePhotos(context, uris)
+                                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                        isImportingRefs = false
+                                        refImportMessage = if (count > 0) {
+                                            if (isIndonesian) "Berhasil mengimpor $count foto referensi ke memori DINOv2!"
+                                            else "Imported $count reference photos into DINOv2 taste memory!"
+                                        } else {
+                                            if (isIndonesian) "Gagal membaca foto referensi."
+                                            else "Could not read selected reference photos."
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         LaunchedEffect(Unit) {
                             OnDeviceMlTasteEngine.refreshSnapshot(context)
                         }
@@ -796,19 +825,40 @@ private fun SettingsContent(
                                             modifier = Modifier.fillMaxWidth()
                                         )
                                     }
-                                    if (mlBrain.totalSamples > 0 || mlBrain.positivePrototypes > 0) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                                            horizontalArrangement = Arrangement.End
+                                    refImportMessage?.let { msg ->
+                                        Text(
+                                            text = msg,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.padding(top = 4.dp)
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                        horizontalArrangement = Arrangement.End
+                                    ) {
+                                        TextButton(
+                                            enabled = !isImportingRefs,
+                                            onClick = {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                refPhotoPicker.launch("image/*")
+                                            }
                                         ) {
+                                            Text(
+                                                if (isIndonesian) "Impor Foto Referensi" else "Import Style Photos"
+                                            )
+                                        }
+                                        if (mlBrain.totalSamples > 0 || mlBrain.positivePrototypes > 0) {
                                             TextButton(
+                                                enabled = !isImportingRefs,
                                                 onClick = {
                                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    refImportMessage = null
                                                     AiLearningMemory.reset(context)
                                                     OnDeviceMlTasteEngine.reset(context)
                                                 }
                                             ) {
-                                                Text(if (isIndonesian) "Reset Otak AI" else "Reset AI Brain")
+                                                Text(if (isIndonesian) "Reset" else "Reset")
                                             }
                                         }
                                     }
@@ -827,6 +877,40 @@ private fun SettingsContent(
                                     onCheckedChange = { checked ->
                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                         OnDeviceMlTasteEngine.setEnabled(context, checked)
+                                    }
+                                )
+                            },
+                            colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+                        )
+                        CardDivider()
+                        var dualSaveAiCrop by remember {
+                            mutableStateOf(eu.indukto.zoombox.ai.ProCameraPrefs.isDualSaveAiCropEnabled(context))
+                        }
+                        ListItem(
+                            headlineContent = {
+                                Text(
+                                    if (isIndonesian) "Simpan 2 Versi (1x Penuh + Crop AI)"
+                                    else "Dual-Save (1x Full + AI Framed Crop)",
+                                    style = MaterialTheme.typography.bodyLarge
+                                )
+                            },
+                            supportingContent = {
+                                Text(
+                                    if (isIndonesian) {
+                                        "Saat memotret 1x dengan bingkai AI aktif, simpan juga versi potongan AI yang diperhalus NAFNet."
+                                    } else {
+                                        "When shooting at 1x with an AI frame active, also save a NAFNet-refined AI crop companion."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            },
+                            trailingContent = {
+                                Switch(
+                                    checked = dualSaveAiCrop,
+                                    onCheckedChange = { enabled ->
+                                        dualSaveAiCrop = enabled
+                                        eu.indukto.zoombox.ai.ProCameraPrefs.setDualSaveAiCropEnabled(context, enabled)
                                     }
                                 )
                             },

@@ -567,6 +567,92 @@ object OnDeviceMlTasteEngine {
         return "ON_DEVICE_ML_TASTE(L${snap.level},n=$totalSamples,dino=${posPrototypes.size}): ${parts.joinToString(", ")}."
     }
 
+    /**
+     * v8.4.7 DINOv2 Visual RAG Reference Photo Importer:
+     * Lets the user import 1..20 favorite aesthetic photos (Pinterest/Instagram/gallery) so TerasFrame
+     * extracts real on-device DINOv2 ViT-S/14 embeddings + light/warmth/framing profiles immediately
+     * without waiting weeks to learn from scratch.
+     */
+    fun importReferencePhotos(context: Context?, uris: List<android.net.Uri>): Int {
+        if (context == null || uris.isEmpty()) return 0
+        val appCtx = context.applicationContext
+        var imported = 0
+        for (uri in uris.take(20)) {
+            var bmp: android.graphics.Bitmap? = null
+            try {
+                val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                appCtx.contentResolver.openInputStream(uri)?.use {
+                    android.graphics.BitmapFactory.decodeStream(it, null, bounds)
+                }
+                val maxSrc = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
+                var sample = 1
+                while (maxSrc / (sample * 2) >= 480) sample *= 2
+                val opts = android.graphics.BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+                }
+                bmp = appCtx.contentResolver.openInputStream(uri)?.use {
+                    android.graphics.BitmapFactory.decodeStream(it, null, opts)
+                }
+                val validBmp = bmp ?: continue
+                DINOv2SemanticEngine.extractPatchGrid(appCtx, validBmp)
+                val emb = DINOv2SemanticEngine.getRecentSceneEmbedding(maxAgeMs = 15_000L)
+                val lightProf = runCatching {
+                    HeroSubjectRanker.estimateBoxLightAndAesthetic(
+                        validBmp,
+                        AiNormalizedBox(0.06f, 0.06f, 0.94f, 0.94f)
+                    )
+                }.getOrNull()
+                val inferredLook = when {
+                    (lightProf?.warmthScore ?: 0f) >= 0.58f -> "senja_i12"
+                    (lightProf?.contrastScore ?: 0f) >= 0.62f -> "classic_film"
+                    else -> "normal"
+                }
+                val inferredEv = when {
+                    (lightProf?.highlightSparkle ?: 0f) >= 0.55f -> -0.3f
+                    else -> 0.0f
+                }
+                val inferredGuideline = if (validBmp.height >= validBmp.width) {
+                    GudoGuidelineType.THIRD_VERTICAL.name
+                } else {
+                    GudoGuidelineType.CROSS.name
+                }
+                synchronized(this) {
+                    ensureLoaded(appCtx)
+                    val sw = sceneMap.getOrPut("REF_STYLE") { SceneWeights() }
+                    recordBanditOutcomeLocked(sw, inferredGuideline, AiEmphasisMode.AUTO.name, inferredLook, reward = 1.6f)
+                    recordCompositionOutcomeLocked(sw, CompositionRule.RULE_OF_THIRDS.name, reward = 1.4f)
+                    updateAestheticAndSubjectWeightsLocked("Reference", lightProf, positive = true, weight = 1.6f)
+                    totalSamples++
+                    if (emb != null && emb.size == EMBED_DIM) {
+                        addPrototypeLocked(
+                            target = posPrototypes,
+                            maxSize = MAX_POS_PROTOTYPES,
+                            proto = VisualPrototype(
+                                embedding = emb.copyOf(),
+                                sceneKey = "REF_STYLE",
+                                zoom = 1.6f,
+                                ev = inferredEv,
+                                guideline = inferredGuideline,
+                                emphasis = AiEmphasisMode.AUTO.name,
+                                lookId = inferredLook,
+                                timestampMs = System.currentTimeMillis()
+                            )
+                        )
+                    }
+                    persistLocked(appCtx)
+                    emitSnapshotLocked()
+                }
+                imported++
+            } catch (_: Throwable) {
+                // Skip unreadable URI gracefully
+            } finally {
+                runCatching { if (bmp != null && !bmp.isRecycled) bmp.recycle() }
+            }
+        }
+        return imported
+    }
+
     @Synchronized
     fun reset(context: Context) {
         ensureLoaded(context)

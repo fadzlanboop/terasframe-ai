@@ -34,12 +34,15 @@ import java.net.URL
  */
 object OfflineVlmDirectorEngine {
 
-    const val MODEL_FILENAME = "InternVL3_5-2B.litertlm"
+    const val MODEL_FILENAME = "gemma-4-E2B-it.litertlm"
+    const val MODEL_LABEL = "Gemma-4-E2B"
     const val MODEL_DOWNLOAD_URL =
-        "https://huggingface.co/litert-community/InternVL3_5-2B/resolve/main/model.litertlm"
-    const val EXPECTED_MIN_BYTES = 1_480_000_000L
-    const val EXPECTED_TOTAL_BYTES = 1_739_000_000L
+        "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm"
+    const val EXPECTED_MIN_BYTES = 2_250_000_000L
+    const val EXPECTED_TOTAL_BYTES = 2_660_000_000L
 
+    private const val LEGACY_INTERN_FILENAME = "InternVL3_5-2B.litertlm"
+    private const val LEGACY_INTERN_MIN_BYTES = 1_480_000_000L
     private const val LEGACY_SMOL_FILENAME = "SmolVLM2-500M.litertlm"
     private const val LEGACY_SMOL_MIN_BYTES = 340_000_000L
 
@@ -50,7 +53,7 @@ object OfflineVlmDirectorEngine {
             val downloadedMb: Int,
             val totalMb: Int
         ) : VlmDownloadState()
-        data class Ready(val sizeMb: Int, val modelLabel: String = "InternVL3.5-2B") : VlmDownloadState()
+        data class Ready(val sizeMb: Int, val modelLabel: String = MODEL_LABEL) : VlmDownloadState()
         data class Error(val message: String) : VlmDownloadState()
     }
 
@@ -78,17 +81,24 @@ object OfflineVlmDirectorEngine {
         val appCtx = context.applicationContext
         val flagshipCandidates = listOfNotNull(
             internalModelFile(appCtx, MODEL_FILENAME),
-            appCtx.getExternalFilesDir(null)?.let { File(it, MODEL_FILENAME) },
-            appCtx.getExternalFilesDir(null)?.let { File(it, "model.litertlm") }
+            appCtx.getExternalFilesDir(null)?.let { File(it, MODEL_FILENAME) }
         )
         flagshipCandidates.firstOrNull { it.exists() && it.length() >= EXPECTED_MIN_BYTES }?.let {
+            return it to MODEL_LABEL
+        }
+        val legacyInternCandidates = listOfNotNull(
+            internalModelFile(appCtx, LEGACY_INTERN_FILENAME),
+            appCtx.getExternalFilesDir(null)?.let { File(it, LEGACY_INTERN_FILENAME) },
+            appCtx.getExternalFilesDir(null)?.let { File(it, "model.litertlm") }
+        )
+        legacyInternCandidates.firstOrNull { it.exists() && it.length() >= LEGACY_INTERN_MIN_BYTES }?.let {
             return it to "InternVL3.5-2B"
         }
-        val legacyCandidates = listOfNotNull(
+        val legacySmolCandidates = listOfNotNull(
             internalModelFile(appCtx, LEGACY_SMOL_FILENAME),
             appCtx.getExternalFilesDir(null)?.let { File(it, LEGACY_SMOL_FILENAME) }
         )
-        legacyCandidates.firstOrNull { it.exists() && it.length() >= LEGACY_SMOL_MIN_BYTES }?.let {
+        legacySmolCandidates.firstOrNull { it.exists() && it.length() >= LEGACY_SMOL_MIN_BYTES }?.let {
             return it to "SmolVLM2-500M"
         }
         return null
@@ -96,7 +106,22 @@ object OfflineVlmDirectorEngine {
 
     fun isFlagshipInstalled(context: Context?): Boolean {
         if (context == null) return false
-        return resolveExistingModelFile(context)?.second == "InternVL3.5-2B"
+        return resolveExistingModelFile(context)?.second == MODEL_LABEL
+    }
+
+    /**
+     * v8.4.6 Silent GPU Pre-Load on Camera Open (Galaxy A56 12 GB RAM prioritized):
+     * Warms Gemma-4-E2B into Xclipse 540 GPU (~676 MB CPU RAM) right after camera opens
+     * so the very first AI scan responds without a 2-4s cold-load stall.
+     */
+    fun prewarmAsync(context: Context?) {
+        if (context == null || engineInitFailed) return
+        val appCtx = context.applicationContext
+        if (!isModelReady(appCtx)) return
+        if (ThermalAiGovernor.selectTier(appCtx) == ThermalAiGovernor.Tier.HOT_OR_LOW_BATTERY) return
+        downloadScope.launch {
+            runCatching { ensureEngine(appCtx) }
+        }
     }
 
     fun refreshStatus(context: Context) {
@@ -215,13 +240,14 @@ object OfflineVlmDirectorEngine {
                     partFile.copyTo(target, overwrite = true)
                     partFile.delete()
                 }
-                // Remove old SmolVLM2 file automatically once flagship InternVL3.5-2B is ready
+                // Automatically clean up legacy slow/older VLM files once Gemma-4-E2B is ready
+                runCatching { internalModelFile(appCtx, LEGACY_INTERN_FILENAME).delete() }
                 runCatching { internalModelFile(appCtx, LEGACY_SMOL_FILENAME).delete() }
                 runCatching { engine?.close() }
                 engine = null
                 engineModelPath = null
                 val finalMb = (target.length() / (1024L * 1024L)).toInt().coerceAtLeast(1)
-                _state.value = VlmDownloadState.Ready(finalMb, "InternVL3.5-2B")
+                _state.value = VlmDownloadState.Ready(finalMb, MODEL_LABEL)
             } catch (ce: CancellationException) {
                 refreshStatus(appCtx)
                 throw ce
@@ -250,6 +276,8 @@ object OfflineVlmDirectorEngine {
         val appCtx = context.applicationContext
         runCatching { internalModelFile(appCtx, MODEL_FILENAME).delete() }
         runCatching { File(internalModelFile(appCtx, MODEL_FILENAME).parentFile, "$MODEL_FILENAME.part").delete() }
+        runCatching { internalModelFile(appCtx, LEGACY_INTERN_FILENAME).delete() }
+        runCatching { File(internalModelFile(appCtx, LEGACY_INTERN_FILENAME).parentFile, "$LEGACY_INTERN_FILENAME.part").delete() }
         runCatching { internalModelFile(appCtx, LEGACY_SMOL_FILENAME).delete() }
         runCatching { File(internalModelFile(appCtx, LEGACY_SMOL_FILENAME).parentFile, "$LEGACY_SMOL_FILENAME.part").delete() }
         _state.value = VlmDownloadState.NotInstalled
@@ -272,7 +300,7 @@ object OfflineVlmDirectorEngine {
                     modelPath = modelFile.absolutePath,
                     backend = Backend.GPU(),
                     visionBackend = Backend.GPU(),
-                    maxNumTokens = 512,
+                    maxNumTokens = 256,
                     maxNumImages = 1,
                     cacheDir = cacheDir.absolutePath
                 )
@@ -282,7 +310,7 @@ object OfflineVlmDirectorEngine {
                     modelPath = modelFile.absolutePath,
                     backend = Backend.CPU(),
                     visionBackend = Backend.CPU(),
-                    maxNumTokens = 512,
+                    maxNumTokens = 256,
                     maxNumImages = 1,
                     cacheDir = cacheDir.absolutePath
                 )
@@ -367,9 +395,9 @@ object OfflineVlmDirectorEngine {
     private fun scheduleIdleUnload(context: Context?) {
         idleUnloadJob?.cancel()
         val delayMs = when (if (context != null) ThermalAiGovernor.selectTier(context) else ThermalAiGovernor.Tier.NORMAL) {
-            ThermalAiGovernor.Tier.HOT_OR_LOW_BATTERY -> 8_000L
-            ThermalAiGovernor.Tier.WARM -> 20_000L
-            ThermalAiGovernor.Tier.NORMAL -> 45_000L
+            ThermalAiGovernor.Tier.HOT_OR_LOW_BATTERY -> 10_000L
+            ThermalAiGovernor.Tier.WARM -> 45_000L
+            ThermalAiGovernor.Tier.NORMAL -> 180_000L
         }
         idleUnloadJob = downloadScope.launch {
             kotlinx.coroutines.delay(delayMs)

@@ -257,6 +257,7 @@ fun CameraPreviewView(
     activeLut: CubeLut? = null,
     useFilteredPreview: Boolean = true,
     aiLiveHardwareZoom: Float = 1.0f,
+    aiFocusTarget: Pair<Float, Float>? = null,
     onZoomChanged: (Float) -> Unit,
     onZoomTick: () -> Unit = {},
     // Visual rubber-band overshoot in zoom-ratio units (0 when settled).
@@ -984,6 +985,27 @@ fun CameraPreviewView(
         }
     }
 
+    // Automatic AI Subject AF/AE/AWB Metering Coupling (Framed & GudoCam style):
+    // When AI locks onto a subject box, fire CameraX FocusMeteringAction directly at
+    // the subject center unless the user has manually locked tap exposure.
+    LaunchedEffect(aiFocusTarget, currentCamera) {
+        val target = aiFocusTarget ?: return@LaunchedEffect
+        val activeCam = currentCamera ?: return@LaunchedEffect
+        if (tapMeterLocked) return@LaunchedEffect
+        val nx = target.first.coerceIn(0.08f, 0.92f)
+        val ny = target.second.coerceIn(0.08f, 0.92f)
+        runCatching {
+            val factory = SurfaceOrientedMeteringPointFactory(1f, 1f)
+            val afPoint = factory.createPoint(nx, ny, 0.12f)
+            val aePoint = factory.createPoint(nx, ny, 0.08f)
+            val action = FocusMeteringAction.Builder(afPoint, FocusMeteringAction.FLAG_AF)
+                .addPoint(aePoint, FocusMeteringAction.FLAG_AE or FocusMeteringAction.FLAG_AWB)
+                .setAutoCancelDuration(6, TimeUnit.SECONDS)
+                .build()
+            activeCam.cameraControl.startFocusAndMetering(action)
+        }
+    }
+
     fun triggerSpotFocusAndMetering(
         tapPos: Offset,
         viewW: Float,
@@ -1118,6 +1140,7 @@ fun CameraPreviewView(
                     kotlin.math.abs(downPos.y - activeReticle.y) <= sliderHitPadY
                 var didEvDrag = false
                 var runningEvFrac = tapMeterEvFraction
+                var verticalZoomCommitted = false
 
                 do {
                     val event = awaitPointerEvent(PointerEventPass.Main)
@@ -1144,8 +1167,9 @@ fun CameraPreviewView(
                     // Ignore touches already consumed by overlay buttons/zoom pills or horizontal filter swipes
                     if (event.changes.any { it.isConsumed }) break
 
-                    // Pinch-to-zoom ONLY (2+ fingers) — prevents accidental single-finger touch/edge/swipe
-                    // from zooming the camera by itself!
+                    // v8.4.3 Custom Zoom: supports BOTH 2-finger pinch AND deliberate 1-finger vertical
+                    // drag up/down on the viewfinder to smoothly adjust custom focal length (23mm..115mm)
+                    // without conflicting with horizontal film-look swipes or single taps!
                     val newZoom = if (pointers.size >= 2) {
                         val pinchFactor = event.calculateZoom()
                         if (kotlin.math.abs(pinchFactor - 1.0f) < 0.004f) null
@@ -1153,6 +1177,26 @@ fun CameraPreviewView(
                             ZoomBoxCalculator.MIN_ZOOM_RATIO - 1.5f,
                             ZoomBoxCalculator.MAX_ZOOM_RATIO + 1.5f
                         )
+                    } else if (!sawMultiTouch && pointers.size == 1) {
+                        val p = pointers.first()
+                        val totalDx = kotlin.math.abs(p.position.x - downPos.x)
+                        val totalDy = kotlin.math.abs(p.position.y - downPos.y)
+                        if (!verticalZoomCommitted && maxMoveSq > slopSq * 1.15f && totalDy > totalDx * 1.45f) {
+                            verticalZoomCommitted = true
+                        }
+                        if (verticalZoomCommitted) {
+                            val panY = event.calculatePan().y
+                            if (kotlin.math.abs(panY) < 0.5f) null
+                            else {
+                                // Drag UP (panY < 0) zooms IN; drag DOWN (panY > 0) zooms OUT smoothly
+                                val scaleStep = (-panY / (heightPx * 0.42f).coerceAtLeast(240f)) *
+                                    runningZoom.coerceIn(1.0f, 5.0f)
+                                (runningZoom + scaleStep).coerceIn(
+                                    ZoomBoxCalculator.MIN_ZOOM_RATIO - 1.5f,
+                                    ZoomBoxCalculator.MAX_ZOOM_RATIO + 1.5f
+                                )
+                            }
+                        } else null
                     } else null
 
                     if (newZoom != null) {

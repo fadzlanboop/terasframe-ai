@@ -48,8 +48,11 @@ object FramedCandidateCropEngine {
 
         val learnedWeights = OnDeviceMlTasteEngine.getLearnedRankerWeights(context)
         val baseZoom = hero.angles.firstOrNull()?.zoom?.coerceIn(1.25f, safeZoomCeiling) ?: 1.5f
+        val subjectSpan = max(box.width, box.height)
+        val isDistantSubject = subjectSpan < 0.30f || baseZoom >= 2.15f
         val tighterZoom = (baseZoom * 1.24f).coerceIn(1.30f, safeZoomCeiling)
-        val widerZoom = (baseZoom * 0.84f).coerceIn(1.25f, safeZoomCeiling)
+        // Never downgrade distance-adaptive zoom for distant subjects; keep full optical/digital reach!
+        val widerZoom = if (isDistantSubject) baseZoom else (baseZoom * 0.88f).coerceIn(1.25f, safeZoomCeiling)
 
         val templates = ArrayList<CropTemplate>(14).apply {
             // Center 3x3 cell candidates (3 zoom steps)
@@ -88,7 +91,7 @@ object FramedCandidateCropEngine {
         val activeTemplates = if (maxCrops < templates.size) templates.take(maxCrops) else templates
         val scored = ArrayList<ScoredCrop>(activeTemplates.size)
         for (tpl in activeTemplates) {
-            val winW = (1f / tpl.zoomScale).coerceIn(0.24f, 0.96f)
+            val winW = (1f / tpl.zoomScale).coerceIn(0.18f, 0.96f)
             val winH = winW
             val left = (box.centerX - tpl.targetX * winW).coerceIn(0f, (1f - winW).coerceAtLeast(0f))
             val top = (box.centerY - tpl.targetY * winH).coerceIn(0f, (1f - winH).coerceAtLeast(0f))

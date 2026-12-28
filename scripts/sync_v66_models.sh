@@ -6,7 +6,7 @@ TMP="${TMPDIR:-$HOME/.cache}/terasframe_v66_models"
 mkdir -p "$ASSETS" "$TMP"
 
 echo "=== [1/3] Menghapus 3 model lama yang sudah diganti versi flagship ==="
-rm -f "$ASSETS/u2netp.tflite" "$ASSETS/quicksrnetlarge.tflite" "$ASSETS/efficientnet_lite2_int8.tflite"
+rm -f "$ASSETS/u2netp.tflite" "$ASSETS/quicksrnetlarge.tflite" "$ASSETS/efficientnet_lite2_int8.tflite" "$ASSETS/realesrgan_x4plus.tflite"
 
 dl() {
   local url="$1"
@@ -18,9 +18,6 @@ dl() {
 echo "=== [2/3] Mengunduh model AI flagship v6.5.0 + v6.6.0 langsung dari Hugging Face ==="
 # 1. U2-Net Full FP16 (84.14 MB)
 dl "https://huggingface.co/litert-community/U-2-Net/resolve/main/u2net_fp16.tflite" "$ASSETS/u2net_fp16.tflite"
-
-# 2. Real-ESRGAN-x4plus (63.93 MB)
-dl "https://huggingface.co/qualcomm/Real-ESRGAN-x4plus/resolve/83a62b3ff0a164a3b0db52a395f4f849c20030db/Real-ESRGAN-x4plus.tflite" "$ASSETS/realesrgan_x4plus.tflite"
 
 # 3. EfficientNet-Lite2 FP32 (23.20 MB)
 dl "https://huggingface.co/litert-community/MediaPipe-ImageClassifier-EfficientNet-Lite2/resolve/main/efficientnet_lite2_float32.tflite" "$ASSETS/efficientnet_lite2_float32.tflite"
@@ -54,8 +51,8 @@ echo "=== [3/3] Verifikasi 20 model .tflite di $ASSETS ==="
 COUNT=$(ls -1 "$ASSETS"/*.tflite 2>/dev/null | wc -l)
 echo "Total file .tflite ditemukan: $COUNT"
 ls -lh "$ASSETS"/*.tflite
-if [ "$COUNT" -lt 20 ]; then
-  echo "PERINGATAN: Jumlah model kurang dari 20 ($COUNT). Cek koneksi internet lalu jalankan ulang."
+if [ "$COUNT" -lt 19 ]; then
+  echo "PERINGATAN: Jumlah model kurang dari 19 ($COUNT). Cek koneksi internet lalu jalankan ulang."
   exit 1
 fi
-echo "SUKSES: Semua 20 model AI flagship v8.0.0 (termasuk NAFNet Natural Denoise) lengkap!"
+echo "SUKSES: Semua 19 model AI flagship v8.4.6 (pure NAFNet tanpa Real-ESRGAN lama) lengkap!"

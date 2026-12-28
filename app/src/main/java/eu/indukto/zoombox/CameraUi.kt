@@ -2307,6 +2307,7 @@ private fun LiveViewfinderPreview(
     evRangeLimit: Float = 2.5f,
     activeLut: CubeLut?,
     aiLiveHardwareZoom: Float = 1.0f,
+    aiFocusTarget: Pair<Float, Float>? = null,
     onImageCapture: (ImageCapture) -> Unit,
     onFlingFired: (direction: Int) -> Unit,
     onZoomTick: () -> Unit,
@@ -2471,6 +2472,7 @@ private fun LiveViewfinderPreview(
         activeLut = activeLut,
         useFilteredPreview = routeFiltered,
         aiLiveHardwareZoom = aiLiveHardwareZoom,
+        aiFocusTarget = aiFocusTarget,
         onZoomChanged = { viewModel.setZoom(it) },
         onZoomTick = onZoomTick,
         onZoomOvershoot = onZoomOvershoot,
@@ -3296,8 +3298,8 @@ fun CameraActiveScreen(
                     if (kotlin.math.abs(targetZ - startZ) < 0.01f) return@collectLatest
                     val isInitialLockIn = startZ <= 1.02f && targetZ > 1.05f
                     if (isInitialLockIn) {
-                        // Hold 1.0x for 1100ms while Phase 1 (620ms orb-to-crop bloom) + Phase 2 (480ms hold) play cleanly
-                        kotlinx.coroutines.delay(1100L)
+                        // Brief 420ms lock-chime hold before silky 60Hz exponential zoom-in to distant subject
+                        kotlinx.coroutines.delay(420L)
                     }
                     // v8.1.0 Silky 60Hz Exponential Zoom with Camera2 HAL IPC pacing (zero Exynos Binder queue stutter!)
                     val durationNs = if (isInitialLockIn) 560_000_000L else 340_000_000L
@@ -3637,6 +3639,13 @@ fun CameraActiveScreen(
                 !showExpSlider && !showTempSlider && !showPresetPicker && selectedPhoto == null,
             evRangeLimit = hardwareProfile.evSliderRangeLimit,
             activeLut = previewLut,
+            aiFocusTarget = if (aiFramingState.stage == AiFlowStage.LOCKED || aiFramingState.stage == AiFlowStage.ALIGN_CAMERA) {
+                aiFramingState.result?.activeAngle?.box?.let { b ->
+                    val qx = ((b.centerX.coerceIn(0.08f, 0.92f) * 25f).toInt() / 25f)
+                    val qy = ((b.centerY.coerceIn(0.08f, 0.92f) * 25f).toInt() / 25f)
+                    Pair(qx, qy)
+                }
+            } else null,
             onImageCapture = { activeImageCapture = it },
             onCameraReady = { activeCamera = it },
             onFlingFired = { direction ->
@@ -4906,6 +4915,23 @@ fun CameraActiveScreen(
         // Spec `bottom-deck`: top 72.77%; `deck-surface` top 78.4% (both black).
         // Smart Auto-Shutter: when AI is LOCKED, Auto-Shutter is ON, and hand is steady for ~900ms,
         // animate a clean progress arc around the shutter button and capture automatically once!
+        // Sync active AI bounding box to CameraViewModel for optional Dual-Save (1x Full + AI Crop)
+        // and fire a crisp iOS-like tactile tick (VibrationEffect.EFFECT_TICK) when frame locks GREEN.
+        LaunchedEffect(aiFramingState.stage, aiFramingState.result?.selectedAngleIndex) {
+            val box = aiFramingState.result?.activeAngle?.box
+            viewModel.activeAiDualCropBox = if (
+                (aiFramingState.stage == AiFlowStage.LOCKED || aiFramingState.stage == AiFlowStage.ALIGN_CAMERA) &&
+                box != null
+            ) {
+                android.graphics.RectF(box.left, box.top, box.right, box.bottom)
+            } else {
+                null
+            }
+            if (aiFramingState.stage == AiFlowStage.LOCKED) {
+                eu.indukto.zoombox.ai.ProCameraPrefs.triggerTactileTick(aiContext)
+            }
+        }
+
         var autoShutterFiredForResult by remember(aiFramingState.result, aiFramingState.stage) {
             mutableStateOf(false)
         }
@@ -4947,7 +4973,7 @@ fun CameraActiveScreen(
                             momentAnticipator.evaluateFrame(mSnap, latestLevelForMotion.isHandSteady, isIdMom)
                         }
                         aiFramingState = aiFramingState.copy(momentStatus = mStat)
-                        if (mStat.isPeakMoment) break
+                        if (mStat.isPeakMoment && (!latestLevelForMotion.hasSensor || latestLevelForMotion.isLevel)) break
                     }
                     kotlinx.coroutines.delay(140L)
                     momentWaitMs += 140L
@@ -5653,9 +5679,23 @@ fun CameraActiveScreen(
 
         // v8.4.0 Automatic GitHub Release Update Notifier (checks on every app open;
         // dismissible with "Nanti Saja" and re-checks on next launch until updated).
+        // v8.4.6 Silent GPU Pre-Load of Gemma-4-E2B on camera open + instant RAM release on background (ON_STOP)
+        val vlmLifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+        androidx.compose.runtime.DisposableEffect(vlmLifecycleOwner) {
+            val vlmLifecycleObs = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) {
+                    eu.indukto.zoombox.ai.OfflineVlmDirectorEngine.unloadEngineNow()
+                }
+            }
+            vlmLifecycleOwner.lifecycle.addObserver(vlmLifecycleObs)
+            onDispose {
+                vlmLifecycleOwner.lifecycle.removeObserver(vlmLifecycleObs)
+            }
+        }
         var availableAppUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
         LaunchedEffect(Unit) {
             kotlinx.coroutines.delay(1_200L)
+            eu.indukto.zoombox.ai.OfflineVlmDirectorEngine.prewarmAsync(aiContext)
             availableAppUpdate = AppUpdateChecker.checkForUpdate(BuildConfig.VERSION_NAME)
         }
         availableAppUpdate?.let { upd ->

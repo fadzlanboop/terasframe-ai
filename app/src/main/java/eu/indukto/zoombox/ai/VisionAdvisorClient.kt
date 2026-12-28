@@ -1836,7 +1836,16 @@ object VisionAdvisorClient {
                 lookahead.whiteBoxLocalRight
             )
             try {
+            if (context != null) cachedAppContext = context.applicationContext
             val lighting = analyzeLightingAndGaps(uprightBitmap)
+
+            // v8.4.5 FULL-MATURITY PARALLEL CONSENSUS (~3.5-6s, Galaxy A56 Exynos 1580 Prioritized):
+            // Runs ALL local vision models (YOLO11m + U2Net + DepthAnythingV2 + DINOv2/M-LSD/FFNet + NIMA)
+            // AND the installed 1.62 GB Offline VLM (InternVL3.5-2B) IN PARALLEL from t=0 so the user's
+            // downloaded 1.62 GB model actively directs EVERY scan and the yellow framing box appears
+            // ONLY when the full AI consensus (box, distance zoom, filter, EV, coaching) is 100% mature!
+            val vlmInstalled = OfflineVlmDirectorEngine.isModelReady(context)
+            val avoidRejectCue = AiLearningMemory.buildAvoidRejectedPromptCue(anchorYaw, anchorPitch)
             val uploadMaxDim = if (slowNetworkMode) (deviceUploadMaxDim - 64).coerceAtLeast(384) else deviceUploadMaxDim
             val uploadQuality = if (slowNetworkMode) (deviceUploadQuality - 6).coerceAtLeast(58) else deviceUploadQuality
             val (uploadBitmap, compareMode) = if (focusPointX == null && !slowNetworkMode) {
@@ -1855,29 +1864,88 @@ object VisionAdvisorClient {
             if (uploadBitmap !== uprightBitmap) {
                 runCatching { uploadBitmap.recycle() }
             }
+
             var mlDetections: List<LocalMlDetection> = emptyList()
-            val perspectiveHint = runCatching { AiGeometryCoach.analyze(uprightBitmap, anchorPitch) }.getOrNull()
-            val avoidRejectCue = AiLearningMemory.buildAvoidRejectedPromptCue(anchorYaw, anchorPitch)
-            val (_, depthLayerCue) = runCatching { analyzeDepthLayersCue(uprightBitmap, isIndonesian, context) }.getOrDefault(false to "")
-            val offlineBrief = runCatching { HybridAiFusionHub.buildOfflineBriefForOnline(context, uprightBitmap) }.getOrNull()
+            var geometry = SceneGeometryProfile()
+            var perspectiveHint: AiPerspectiveHint? = null
+            var depthLayerCue = ""
+            var offlineBrief: HybridAiFusionHub.OfflineVisionBrief? = null
+            var parallelVlmAdvice: OfflineVlmDirectorEngine.VlmDirectorAdvice? = null
+
+            coroutineScope {
+                val detJob = async(Dispatchers.Default) {
+                    detectLocalSubjectsHybrid(
+                        uprightBitmap, context, isIndonesian, uprightFocus?.first, uprightFocus?.second,
+                        anchorYaw, anchorPitch, runNeuralSaliency = true
+                    )
+                }
+                val geomJob = async(Dispatchers.Default) { analyzeSceneGeometry(uprightBitmap) }
+                val perspJob = async(Dispatchers.Default) { runCatching { AiGeometryCoach.analyze(uprightBitmap, anchorPitch) }.getOrNull() }
+                val depthJob = async(Dispatchers.Default) {
+                    runCatching { analyzeDepthLayersCue(uprightBitmap, isIndonesian, context) }.getOrDefault(false to "")
+                }
+                val briefJob = async(Dispatchers.Default) {
+                    runCatching { HybridAiFusionHub.buildOfflineBriefForOnline(context, uprightBitmap) }.getOrNull()
+                }
+                // Stage 1 (~150-250ms): Run all fast on-device vision & geometry detectors in parallel
+                mlDetections = detJob.await()
+                geometry = geomJob.await()
+                perspectiveHint = perspJob.await()
+                depthLayerCue = depthJob.await().second
+                offlineBrief = briefJob.await()
+
+                // Stage 2: Hidden Context-Aware Telemetry Injection into Gemma-4-E2B
+                // Feed live YOLO subject position/count, depth layer, gyro pitch/horizon tilt,
+                // and lighting score so Gemma-4-E2B produces razor-sharp, grounded coaching.
+                parallelVlmAdvice = if (vlmInstalled && context != null) {
+                    val primaryDet = mlDetections.firstOrNull()
+                    val posDesc = primaryDet?.let { d ->
+                        val hPos = when {
+                            d.box.centerX < 0.38f -> if (isIndonesian) "kiri" else "left"
+                            d.box.centerX > 0.62f -> if (isIndonesian) "kanan" else "right"
+                            else -> if (isIndonesian) "tengah" else "center"
+                        }
+                        if (isIndonesian) "${mlDetections.size} subjek (${d.label} di sisi $hPos)"
+                        else "${mlDetections.size} subject(s) (${d.label} on $hPos)"
+                    }
+                    val tiltDesc = if (kotlin.math.abs(anchorPitch) >= 3f) {
+                        if (isIndonesian) "sudut kamera ${anchorPitch.toInt()}°" else "camera pitch ${anchorPitch.toInt()}°"
+                    } else null
+                    val lightDesc = when {
+                        lighting.avgLuma < 65f -> if (isIndonesian) "cahaya redup (${lighting.avgLuma.toInt()})" else "low light (${lighting.avgLuma.toInt()})"
+                        lighting.avgLuma > 205f -> if (isIndonesian) "cahaya sangat terang/silau" else "very bright/harsh light"
+                        lighting.topLuma > lighting.centerLuma + 28f -> if (isIndonesian) "latar langit terang (backlight)" else "bright sky backlight"
+                        else -> if (isIndonesian) "cahaya seimbang" else "balanced light"
+                    }
+                    val telemetrySummary = listOfNotNull(
+                        posDesc,
+                        depthLayerCue.takeIf { it.isNotBlank() },
+                        perspectiveHint?.promptCue?.takeIf { it.isNotBlank() },
+                        tiltDesc,
+                        lightDesc,
+                        offlineBrief?.topSceneLabel?.takeIf { it.isNotBlank() }?.let {
+                            if (isIndonesian) "adegan $it" else "scene $it"
+                        }
+                    ).joinToString("; ")
+                    withContext(Dispatchers.IO) {
+                        withTimeoutOrNull(6_000L) {
+                            OfflineVlmDirectorEngine.describeAndDirectOffline(
+                                context = context,
+                                bitmap = uprightBitmap,
+                                isIndonesian = isIndonesian,
+                                subjectHint = primaryDet?.label ?: scoutCandidate?.subjectName,
+                                telemetryHint = telemetrySummary
+                            )
+                        }
+                    }
+                } else null
+            }
+
             val perspectiveCue = listOf(perspectiveHint?.promptCue.orEmpty(), depthLayerCue, offlineBrief?.promptBlock.orEmpty(), avoidRejectCue)
                 .filter { it.isNotBlank() }
                 .joinToString(" ")
-            if (context != null) cachedAppContext = context.applicationContext
             val onlineStartMs = System.currentTimeMillis()
 
-            // v8.3.0 TRUE 2-STAGE FRAMED + GUDOCAM HYBRID ARCHITECTURE:
-            // Stage 1 (< 0.3s): Run fast 20-model local engine + 14-Crop Framed NIMA IMMEDIATELY and deliver
-            // the crisp framing box to the viewfinder without waiting for network upload or cloud latency!
-            // Stage 2 (background): Free Cloud AI (apiii-xrina.my.id: GPT/Gemini 2.5 Pro/Flash ensemble)
-            // refines coaching text, film filter, EV, and alternative angles WITHOUT shifting the locked box.
-            // Offline InternVL3.5-2B (1.62 GB) stays asleep while online to save Galaxy A56 RAM & battery,
-            // waking ONLY if offline or apiii-xrina.my.id is unavailable!
-            mlDetections = detectLocalSubjectsHybrid(
-                uprightBitmap, context, isIndonesian, uprightFocus?.first, uprightFocus?.second,
-                anchorYaw, anchorPitch, runNeuralSaliency = true
-            )
-            val geometry = analyzeSceneGeometry(uprightBitmap)
             val rawOfflineCat = detectOfflineSceneCategory(uprightBitmap, lighting)
             val baseOfflineCat = HybridAiFusionHub.resolveHybridOfflineCategory(rawOfflineCat, offlineBrief?.topSceneLabel)
             val hasYoloPerson = mlDetections.any { it.isPerson }
@@ -1915,7 +1983,7 @@ object VisionAdvisorClient {
                 isIndonesian = isIndonesian,
                 lighting = lighting,
                 hasNaturalFrameCue = lighting.hasNaturalFrameGap || geometry.isArchitecturalOrVertical,
-                sourceMode = "AI",
+                sourceMode = if (parallelVlmAdvice != null) "AI-VLM" else "AI",
                 mlDetections = mlDetections,
                 geometry = geometry
             )
@@ -1935,9 +2003,14 @@ object VisionAdvisorClient {
             val inheritedLookName = if (inheritedLookId != offlineWithGem.recommendedLookId && onlinePrior != null) {
                 onlinePrior.recommendedLookName
             } else offlineWithGem.recommendedLookName
+            val vlmCoaching = parallelVlmAdvice?.coachingLine?.trim().orEmpty()
             val instantOfflineStage1 = offlineWithGem.copy(
-                sourceMode = if (onlinePrior != null && offlineWithGem.lightingNote.isBlank()) "AI+PRIOR" else "AI",
-                lightingNote = offlineWithGem.lightingNote.ifBlank { onlinePrior?.lightingNote.orEmpty() },
+                sourceMode = when {
+                    vlmCoaching.isNotBlank() -> "AI-VLM"
+                    onlinePrior != null && offlineWithGem.lightingNote.isBlank() -> "AI+PRIOR"
+                    else -> "AI"
+                },
+                lightingNote = vlmCoaching.ifBlank { offlineWithGem.lightingNote.ifBlank { onlinePrior?.lightingNote.orEmpty() } },
                 recommendedLookId = inheritedLookId,
                 recommendedLookName = inheritedLookName
             )
@@ -1946,14 +2019,11 @@ object VisionAdvisorClient {
                 lookahead,
                 lighting
             )
-            // Deliver Stage 1 immediately (< 0.3s) so the framing box locks onto the viewfinder like Framed & GudoCam!
-            if (onInstantLocalReady != null) {
-                runCatching { onInstantLocalReady(instantLocalScreenResult) }
-            }
 
             // Stage 2: Background Free Cloud AI Coaching & Refinement via apiii-xrina.my.id
             var localVlmAdvice: OfflineVlmDirectorEngine.VlmDirectorAdvice? = null
-            val onlineResult = withTimeoutOrNull(GLOBAL_AI_DEADLINE_MS) {
+            val cloudBudgetMs = if (vlmCoaching.isNotBlank()) 1_800L else GLOBAL_AI_DEADLINE_MS
+            val onlineResult = withTimeoutOrNull(cloudBudgetMs) {
                 val publicUrl = uploadTemporaryImageFast(jpegBytes)
                 if (publicUrl == null) return@withTimeoutOrNull null
                 val vlmLocal: OfflineVlmDirectorEngine.VlmDirectorAdvice? = null
@@ -2088,37 +2158,24 @@ object VisionAdvisorClient {
                     lookahead,
                     lighting
                 )
-                return@runCatching if (onInstantLocalReady != null) {
-                    mergeCloudRefinementPreservingBox(
-                        localLocked = instantLocalScreenResult,
-                        cloudRefined = cloudScreen,
-                        isIndonesian = isIndonesian
+                val mergedMature = mergeCloudRefinementPreservingBox(
+                    localLocked = instantLocalScreenResult,
+                    cloudRefined = cloudScreen,
+                    isIndonesian = isIndonesian
+                )
+                return@runCatching if (vlmCoaching.isNotBlank()) {
+                    mergedMature.copy(
+                        sourceMode = "AI-VLM+CLOUD",
+                        lightingNote = mergedMature.lightingNote.ifBlank { vlmCoaching }
                     )
                 } else {
-                    cloudScreen
+                    mergedMature
                 }
             }
 
-            // Tier 3 (Offline / Cloud Busy Fallback): Only now wake InternVL3.5-2B (1.62 GB) to supply
-            // rich local photography coaching without shifting the locked Stage-1 box!
-            val sensorTelemetry = "box=(${String.format(Locale.US, "%.2f,%.2f", offlineWithGem.box.centerX, offlineWithGem.box.centerY)}),score=${offlineWithGem.compositionScore}/100,ev=${String.format(Locale.US, "%+.1f", offlineWithGem.suggestedEv)},rule=${offlineWithGem.rule.name}"
-            val vlmAdvice = if (OfflineVlmDirectorEngine.isModelReady(context)) {
-                OfflineVlmDirectorEngine.describeAndDirectOffline(
-                    context = context,
-                    bitmap = uprightBitmap,
-                    isIndonesian = isIndonesian,
-                    subjectHint = offlineNames.firstOrNull(),
-                    telemetryHint = sensorTelemetry
-                )
-            } else null
-            if (vlmAdvice != null && vlmAdvice.coachingLine.isNotBlank()) {
-                instantLocalScreenResult.copy(
-                    sourceMode = "AI-VLM",
-                    lightingNote = vlmAdvice.coachingLine
-                )
-            } else {
-                instantLocalScreenResult
-            }
+            // Tier 3 (Full Mature Local + 1.62 GB InternVL3.5-2B Result):
+            // parallelVlmAdvice already ran in parallel from t=0 and is fused into instantLocalScreenResult!
+            instantLocalScreenResult
             } finally {
                 if (uprightBitmap !== activeBitmap) {
                     runCatching { uprightBitmap.recycle() }
@@ -4256,12 +4313,12 @@ object VisionAdvisorClient {
      * (zero pixelated digital crop, zero watercolor ISP denoise) based on live scene luminance.
      */
     internal fun predictSafeCrispZoomCeiling(lighting: SceneLightingProfile?): Float {
-        if (lighting == null) return 2.8f
+        if (lighting == null) return 3.6f
         return when {
-            lighting.isLowLight || lighting.meanLuma < 0.20f -> 2.40f
-            lighting.meanLuma < 0.36f -> 3.60f
-            lighting.meanLuma >= 0.36f -> 4.60f
-            else -> 3.80f
+            lighting.isLowLight || lighting.meanLuma < 0.20f -> 3.20f
+            lighting.meanLuma < 0.36f -> 4.20f
+            lighting.meanLuma >= 0.36f -> 5.00f
+            else -> 4.20f
         }
     }
 
@@ -4320,8 +4377,8 @@ object VisionAdvisorClient {
         }
         // Pyramid perspective boost: distant objects higher in the inverted pyramid zoom closer
         val depthBoost = (1.0f + (pyramidDepth - 1.0f) * 0.42f).coerceIn(1.0f, 1.58f)
-        val raw = ((targetFill / geomSpan) * depthBoost).coerceIn(1.25f, 4.8f)
-        return (kotlin.math.round(raw * 20f) / 20f).coerceIn(1.25f, 4.8f)
+        val raw = ((targetFill / geomSpan) * depthBoost).coerceIn(1.25f, 5.0f)
+        return (kotlin.math.round(raw * 20f) / 20f).coerceIn(1.25f, 5.0f)
     }
 
     /**

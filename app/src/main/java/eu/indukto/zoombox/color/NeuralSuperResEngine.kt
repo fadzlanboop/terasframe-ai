@@ -47,7 +47,7 @@ object NeuralSuperResEngine {
         if (disabled) return null
         interpreter?.let { return it }
         val appCtx = context.applicationContext
-        val candidates = listOf(NAFNET_ASSET, ESRGAN_ASSET)
+        val candidates = listOf(NAFNET_ASSET)
         for (assetName in candidates) {
             try {
                 val opts = Interpreter.Options().apply {
@@ -88,6 +88,31 @@ object NeuralSuperResEngine {
     fun shouldEnhance(width: Int, height: Int, residualDigitalZoom: Float): Boolean {
         if (width < 128 || height < 128) return false
         return residualDigitalZoom >= 1.35f || min(width, height) <= 1800
+    }
+
+    /**
+     * Fast 16x16 sampled Rec.709 luma estimate (~0.05 ms, zero bitmap allocation).
+     * Used to auto-enable NAFNet natural denoise on low-light/night 1x captures
+     * while keeping bright daylight 1x captures untouched and instant.
+     */
+    private fun estimateAverageLuma(bitmap: Bitmap): Float {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0) return 255f
+        val samples = 16
+        var sum = 0f
+        var count = 0
+        for (sy in 0 until samples) {
+            val y = ((sy + 0.5f) * h / samples).toInt().coerceIn(0, h - 1)
+            for (sx in 0 until samples) {
+                val x = ((sx + 0.5f) * w / samples).toInt().coerceIn(0, w - 1)
+                val c = bitmap.getPixel(x, y)
+                val luma = 0.2126f * Color.red(c) + 0.7152f * Color.green(c) + 0.0722f * Color.blue(c)
+                sum += luma
+                count++
+            }
+        }
+        return if (count > 0) sum / count else 255f
     }
 
     private fun runTile(interp: Interpreter, tileIn: Bitmap): Bitmap? {
@@ -145,8 +170,13 @@ object NeuralSuperResEngine {
         residualDigitalZoom: Float
     ): Bitmap {
         if (context == null || bitmap.isRecycled) return bitmap
-        if (!shouldEnhance(bitmap.width, bitmap.height, residualDigitalZoom)) return bitmap
+        if (bitmap.width < 128 || bitmap.height < 128) return bitmap
+        val zoomTrigger = shouldEnhance(bitmap.width, bitmap.height, residualDigitalZoom)
+        val lowLight1xTrigger = !zoomTrigger && estimateAverageLuma(bitmap) < 86f
+        if (!zoomTrigger && !lowLight1xTrigger) return bitmap
         val interp = ensureInitialized(context) ?: return bitmap
+        // Only run NAFNet natural denoise on low-light 1x captures; never run Real-ESRGAN on 1x.
+        if (lowLight1xTrigger && activeModelName != NAFNET_ASSET) return bitmap
 
         val grid = 2
         val detailMapW = outW * grid
@@ -192,11 +222,15 @@ object NeuralSuperResEngine {
 
             val isNafNet = activeModelName == NAFNET_ASSET
             val strength = if (isNafNet) {
-                if (residualDigitalZoom >= 2.2f) 0.68f else 0.54f
+                when {
+                    lowLight1xTrigger -> 0.42f
+                    residualDigitalZoom >= 2.2f -> 0.68f
+                    else -> 0.54f
+                }
             } else {
                 if (residualDigitalZoom >= 2.5f) 0.65f else 0.48f
             }
-            val clampDelta = if (isNafNet) 26 else 22
+            val clampDelta = if (isNafNet && !lowLight1xTrigger) 26 else 22
             val rowOut = IntArray(w)
             val srRow = IntArray(detailMapW)
             val baseRow = IntArray(detailMapW)

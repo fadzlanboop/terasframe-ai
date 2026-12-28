@@ -35,7 +35,8 @@ enum class PoseCategory(val labelId: String, val labelEn: String) {
     STAND("Berdiri", "Stand"),
     SIT("Duduk", "Sit"),
     SELFIE("Selfie", "Selfie"),
-    DUO("Berdua", "Duo")
+    DUO("Berdua", "Duo"),
+    EDITORIAL("Editorial", "Editorial")
 }
 
 data class PosePreset(
@@ -84,7 +85,48 @@ object AiPoseCatalog {
         PosePreset("duo_walk", "Jalan Berdua", "Couple Walk", PoseCategory.DUO,
             "Berjalan berdampingan santai, saling menoleh ringan.", "Walk side-by-side naturally, light glance."),
         PosePreset("duo_candid", "Candid Tawa", "Candid Duo", PoseCategory.DUO,
-            "Saling mendekat di tengah frame, ekspresi natural.", "Bring shoulders close in center frame, candid laugh.")
+            "Saling mendekat di tengah frame, ekspresi natural.", "Bring shoulders close in center frame, candid laugh."),
+        // v8.4.7 Pro Photographer Pose Bank (+20 curated Framed/GudoCam templates = 36 total)
+        PosePreset("stand_back_view", "Tampak Belakang", "Scenic Back View", PoseCategory.STAND,
+            "Menghadap pemandangan, kepala sedikit menoleh 20°.", "Face the scenery, turn head slightly 20°."),
+        PosePreset("stand_coat_drape", "Jaket Bahu", "Jacket Over Shoulder", PoseCategory.STAND,
+            "Satu tangan memegang jaket di bahu, pinggul miring ringan.", "Hold jacket casually over shoulder, slight hip shift."),
+        PosePreset("stand_hair_tuck", "Rapikan Rambut", "Hair Tuck Candid", PoseCategory.STAND,
+            "Satu tangan merapikan rambut, tatapan santai ke samping.", "Tuck hair lightly with one hand, relaxed off-camera gaze."),
+        PosePreset("stand_street_cross", "Zebra Cross", "Street Stride", PoseCategory.STAND,
+            "Langkah lebar natural di sepertiga kiri/kanan jalan.", "Confident natural stride placed on the side third."),
+        PosePreset("stand_archway", "Bingkai Pintu", "Archway Frame", PoseCategory.STAND,
+            "Berdiri di tengah lengkungan pintu/lorong simetris.", "Stand centered inside doorway or corridor arch."),
+        PosePreset("stand_sunset_arms", "Siluet Senja", "Sunset Arms Open", PoseCategory.STAND,
+            "Rentangkan tangan ringan menghadap cahaya langit senja.", "Open arms softly toward sunset sky silhouette."),
+        PosePreset("sit_floor_editorial", "Duduk Lantai", "Floor Editorial", PoseCategory.SIT,
+            "Satu lutut ditekuk, siku bertumpu santai di lutut.", "Bend one knee up, rest elbow naturally on knee."),
+        PosePreset("sit_bench_side", "Bangku Taman", "Park Bench Side", PoseCategory.SIT,
+            "Duduk menyamping di tepi bangku, kaki menjulur diagonal.", "Sit sideways on bench edge, legs angled diagonally."),
+        PosePreset("sit_balcony_lean", "Sandar Balkon", "Balcony Lean", PoseCategory.SIT,
+            "Kedua siku bertumpu di pagar balkon, lihat ke kejauhan.", "Rest both elbows on balcony rail, gaze into distance."),
+        PosePreset("sit_coffee_overhead", "Kopi & Tangan", "Coffee Lean-In", PoseCategory.SIT,
+            "Condong sedikit ke depan di meja kafe, dua tangan di cangkir.", "Lean slightly forward over cafe table, hands around cup."),
+        PosePreset("selfie_mirror_fit", "Mirror OOTD", "Mirror Fit Check", PoseCategory.SELFIE,
+            "HP sedikit miring di dada, satu kaki maju agar jenjang.", "Tilt phone lightly at chest, step one foot forward."),
+        PosePreset("selfie_sun_kissed", "Cahaya Emas", "Golden Sun-Kissed", PoseCategory.SELFIE,
+            "Hadapkan pipi ke cahaya matahari sore dari samping 35°.", "Angle cheek 35° into warm side sunlight."),
+        PosePreset("selfie_hand_frame", "Tangan di Pipi", "Soft Cheek Frame", PoseCategory.SELFIE,
+            "Tempelkan jari lembut di pipi/rahang, bahu sedikit naik.", "Rest fingers lightly along cheek, soften shoulders."),
+        PosePreset("selfie_shoulder_pop", "Bahu Serong", "Shoulder Pop", PoseCategory.SELFIE,
+            "Putar bahu 30° ke samping agar garis leher lebih tegas.", "Angle shoulders 30° to define neckline cleanly."),
+        PosePreset("duo_back_hug", "Peluk Belakang", "Warm Back Hug", PoseCategory.DUO,
+            "Berdiri rapat di tengah frame, kepala saling mendekat.", "Stand close in center frame, bring heads gently together."),
+        PosePreset("duo_forehead", "Dahi Bertemu", "Forehead Touch", PoseCategory.DUO,
+            "Profil samping saling berhadapan dekat di sepertiga tengah.", "Side profiles facing closely in the center third."),
+        PosePreset("duo_cafe_opposite", "Kafe Berhadapan", "Cafe Across Table", PoseCategory.DUO,
+            "Duduk berseberangan di meja kafe, fokus ke interaksi hangat.", "Sit across cafe table, capture warm natural interaction."),
+        PosePreset("duo_height_diff", "Sandar Bahu", "Shoulder Lean Duo", PoseCategory.DUO,
+            "Satu orang bersandar santai di bahu pasangan, senyum tipis.", "Lean lightly onto partner's shoulder, relaxed smile."),
+        PosePreset("edit_low_angle_power", "Low Angle Pro", "Low-Angle Hero", PoseCategory.EDITORIAL,
+            "Turunkan kamera sejajar pinggang agar tubuh tampak megah.", "Lower camera to waist level for heroic editorial height."),
+        PosePreset("edit_silhouette_frame", "Frame Minimalis", "Minimalist Negative Space", PoseCategory.EDITORIAL,
+            "Tempatkan subjek kecil di 1/3 bawah dengan 2/3 ruang lega.", "Place subject compact on lower third with 2/3 clean space.")
     )
 }
 
@@ -283,6 +325,122 @@ fun AiPoseGuideCanvas(
                     moveTo(w * 0.70f, h * 0.41f)
                     lineTo(w * 0.68f, h * 0.62f)
                     lineTo(w * 0.69f, h * 0.87f)
+                }
+                strokePath(body)
+            }
+            "stand_back_view", "stand_archway", "edit_low_angle_power" -> {
+                val headY = if (preset.id == "edit_low_angle_power") 0.18f else 0.25f
+                drawHead(w * 0.50f, h * headY, w * 0.052f, h * 0.050f)
+                val body = Path().apply {
+                    moveTo(w * 0.36f, h * (headY + 0.11f))
+                    quadraticTo(w * 0.50f, h * (headY + 0.07f), w * 0.64f, h * (headY + 0.11f))
+                    moveTo(w * 0.39f, h * (headY + 0.11f))
+                    lineTo(w * 0.42f, h * 0.60f)
+                    lineTo(w * 0.40f, h * 0.90f)
+                    moveTo(w * 0.61f, h * (headY + 0.11f))
+                    lineTo(w * 0.58f, h * 0.60f)
+                    lineTo(w * 0.62f, h * 0.90f)
+                    if (preset.id == "stand_archway") {
+                        moveTo(w * 0.18f, h * 0.92f)
+                        lineTo(w * 0.18f, h * 0.30f)
+                        quadraticTo(w * 0.50f, h * 0.05f, w * 0.82f, h * 0.30f)
+                        lineTo(w * 0.82f, h * 0.92f)
+                    }
+                }
+                strokePath(body)
+            }
+            "stand_coat_drape", "stand_hair_tuck", "stand_street_cross" -> {
+                val cx = if (preset.id == "stand_street_cross") 0.44f else 0.50f
+                drawHead(w * cx, h * 0.24f, w * 0.054f, h * 0.052f)
+                val body = Path().apply {
+                    moveTo(w * (cx - 0.12f), h * 0.35f)
+                    quadraticTo(w * cx, h * 0.31f, w * (cx + 0.13f), h * 0.34f)
+                    moveTo(w * (cx - 0.09f), h * 0.35f)
+                    lineTo(w * (cx - 0.07f), h * 0.58f)
+                    lineTo(w * (cx - 0.13f), h * 0.88f)
+                    moveTo(w * (cx + 0.09f), h * 0.34f)
+                    lineTo(w * (cx + 0.08f), h * 0.58f)
+                    lineTo(w * (cx + 0.15f), h * 0.88f)
+                    // Raised candid arm (hair tuck or coat over shoulder)
+                    moveTo(w * (cx + 0.13f), h * 0.34f)
+                    quadraticTo(w * (cx + 0.20f), h * 0.29f, w * (cx + 0.07f), h * 0.24f)
+                    moveTo(w * (cx - 0.12f), h * 0.35f)
+                    lineTo(w * (cx - 0.16f), h * 0.56f)
+                }
+                strokePath(body)
+            }
+            "stand_sunset_arms", "edit_silhouette_frame" -> {
+                val isMini = preset.id == "edit_silhouette_frame"
+                val headY = if (isMini) 0.56f else 0.28f
+                val scale = if (isMini) 0.65f else 1.0f
+                drawHead(w * 0.50f, h * headY, w * 0.052f * scale, h * 0.050f * scale)
+                val body = Path().apply {
+                    moveTo(w * (0.50f - 0.12f * scale), h * (headY + 0.10f * scale))
+                    lineTo(w * (0.50f + 0.12f * scale), h * (headY + 0.10f * scale))
+                    moveTo(w * (0.50f - 0.08f * scale), h * (headY + 0.10f * scale))
+                    lineTo(w * (0.50f - 0.07f * scale), h * (headY + 0.58f * scale))
+                    moveTo(w * (0.50f + 0.08f * scale), h * (headY + 0.10f * scale))
+                    lineTo(w * (0.50f + 0.07f * scale), h * (headY + 0.58f * scale))
+                    if (!isMini) {
+                        moveTo(w * 0.38f, h * 0.38f)
+                        lineTo(w * 0.18f, h * 0.28f)
+                        moveTo(w * 0.62f, h * 0.38f)
+                        lineTo(w * 0.82f, h * 0.28f)
+                    }
+                }
+                strokePath(body)
+            }
+            "sit_floor_editorial", "sit_bench_side", "sit_balcony_lean", "sit_coffee_overhead" -> {
+                val cx = if (preset.id == "sit_bench_side") 0.43f else 0.50f
+                drawHead(w * cx, h * 0.32f, w * 0.060f, h * 0.058f)
+                val body = Path().apply {
+                    moveTo(w * (cx - 0.14f), h * 0.44f)
+                    quadraticTo(w * cx, h * 0.39f, w * (cx + 0.14f), h * 0.44f)
+                    moveTo(w * (cx - 0.12f), h * 0.44f)
+                    lineTo(w * (cx - 0.16f), h * 0.66f)
+                    lineTo(w * (cx + 0.08f), h * 0.72f)
+                    moveTo(w * (cx + 0.12f), h * 0.44f)
+                    lineTo(w * (cx + 0.18f), h * 0.66f)
+                    lineTo(w * (cx + 0.22f), h * 0.86f)
+                    if (preset.id == "sit_balcony_lean" || preset.id == "sit_coffee_overhead") {
+                        moveTo(w * 0.14f, h * 0.68f)
+                        lineTo(w * 0.86f, h * 0.68f)
+                    }
+                }
+                strokePath(body)
+            }
+            "selfie_mirror_fit", "selfie_sun_kissed", "selfie_hand_frame", "selfie_shoulder_pop" -> {
+                val cx = if (preset.id == "selfie_sun_kissed") 0.54f else 0.50f
+                drawHead(w * cx, h * 0.34f, w * 0.105f, h * 0.105f)
+                val body = Path().apply {
+                    moveTo(w * (cx - 0.24f), h * 0.58f)
+                    quadraticTo(w * cx, h * 0.48f, w * (cx + 0.24f), h * 0.60f)
+                    moveTo(w * (cx - 0.22f), h * 0.58f)
+                    lineTo(w * (cx - 0.26f), h * 0.88f)
+                    moveTo(w * (cx + 0.22f), h * 0.60f)
+                    lineTo(w * (cx + 0.25f), h * 0.88f)
+                    if (preset.id == "selfie_hand_frame") {
+                        moveTo(w * (cx - 0.15f), h * 0.56f)
+                        quadraticTo(w * (cx - 0.12f), h * 0.44f, w * (cx - 0.08f), h * 0.40f)
+                    }
+                }
+                strokePath(body)
+            }
+            "duo_back_hug", "duo_forehead", "duo_cafe_opposite", "duo_height_diff" -> {
+                val sep = if (preset.id == "duo_cafe_opposite") 0.22f else 0.10f
+                val leftY = if (preset.id == "duo_height_diff") 0.25f else 0.28f
+                val rightY = if (preset.id == "duo_height_diff") 0.31f else 0.29f
+                drawHead(w * (0.50f - sep), h * leftY, w * 0.056f, h * 0.055f)
+                drawHead(w * (0.50f + sep), h * rightY, w * 0.054f, h * 0.053f)
+                val body = Path().apply {
+                    moveTo(w * (0.50f - sep - 0.11f), h * (leftY + 0.11f))
+                    quadraticTo(w * (0.50f - sep), h * (leftY + 0.08f), w * (0.50f - sep + 0.10f), h * (leftY + 0.12f))
+                    moveTo(w * (0.50f - sep - 0.09f), h * (leftY + 0.11f))
+                    lineTo(w * (0.50f - sep - 0.08f), h * 0.86f)
+                    moveTo(w * (0.50f + sep - 0.10f), h * (rightY + 0.11f))
+                    quadraticTo(w * (0.50f + sep), h * (rightY + 0.08f), w * (0.50f + sep + 0.11f), h * (rightY + 0.12f))
+                    moveTo(w * (0.50f + sep + 0.09f), h * (rightY + 0.12f))
+                    lineTo(w * (0.50f + sep + 0.08f), h * 0.86f)
                 }
                 strokePath(body)
             }
