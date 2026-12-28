@@ -854,6 +854,11 @@ fun CameraPreviewView(
     var tapMeterSliderSupported by remember { mutableStateOf(false) }
     val tapRingScale = remember { Animatable(1f) }
 
+    val currentEvRangeLimit by rememberUpdatedState(evRangeLimit)
+    val currentCamera by rememberUpdatedState(camera)
+    val currentBoundFiltered by rememberUpdatedState(boundRouteFiltered)
+    val currentStockFallback by rememberUpdatedState(forceStockFallback)
+
     var lastLensRoleForAeMatch by remember { mutableStateOf(selectedLensRole) }
     var preSwitchFrameLuma by remember { mutableFloatStateOf(-1f) }
 
@@ -1044,10 +1049,6 @@ fun CameraPreviewView(
     val currentOnZoomOvershoot by rememberUpdatedState(onZoomOvershoot)
     val currentZoomEnabled by rememberUpdatedState(zoomEnabled)
     val currentTapToMeterEnabled by rememberUpdatedState(tapToMeterEnabled)
-    val currentEvRangeLimit by rememberUpdatedState(evRangeLimit)
-    val currentCamera by rememberUpdatedState(camera)
-    val currentBoundFiltered by rememberUpdatedState(boundRouteFiltered)
-    val currentStockFallback by rememberUpdatedState(forceStockFallback)
     val touchSlopPx = LocalViewConfiguration.current.touchSlop
     val density = LocalDensity.current
 
