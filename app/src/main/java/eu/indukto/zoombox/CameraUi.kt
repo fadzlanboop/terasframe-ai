@@ -2519,7 +2519,7 @@ fun CameraActiveScreen(
             maxEdge = hardwareProfile.aiUploadMaxEdge,
             jpegQuality = hardwareProfile.aiUploadJpegQuality
         )
-        if (eu.indukto.zoombox.ai.ProCameraPrefs.isCloudAiAssistEnabled(aiContext)) {
+        if (eu.indukto.zoombox.ai.ProCameraPrefs.isCloudAiAssistEnabled(context)) {
             VisionAdvisorClient.prewarmConnections()
         }
     }
