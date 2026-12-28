@@ -959,7 +959,7 @@ internal fun LookEditorPanelHost(
                 // application/octet-stream, or left untyped by file managers and
                 // cloud providers, so any narrower filter hides the very file the
                 // user tapped "Load .cube" for.
-                lutPicker.launch(arrayOf("*/*"))
+                eu.indukto.zoombox.ai.ProCameraPrefs.suppressAutoKillForSystemPicker = true; lutPicker.launch(arrayOf("*/*"))
             },
             onClearLut = {
                 lutError = false

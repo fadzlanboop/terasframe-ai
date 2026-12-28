@@ -54,6 +54,14 @@ object VisionAdvisorClient {
     private const val TIMEOUT_MS = 4_200
     private const val UPLOAD_TIMEOUT_MS = 2_400
     private const val GLOBAL_AI_DEADLINE_MS = 5_000L
+    // Detached daemon executors so blocking native JNI (LiteRT-LM) or blocking HTTP sockets
+    // NEVER freeze Kotlin withTimeoutOrNull() past the user's 3.5-5.5s wall-clock budget.
+    private val detachedVlmExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "TerasFrame-VLM").apply { isDaemon = true }
+    }
+    private val detachedCloudExecutor = java.util.concurrent.Executors.newCachedThreadPool { r ->
+        Thread(r, "TerasFrame-Cloud").apply { isDaemon = true }
+    }
     private const val QUOTA_COOLDOWN_MS = 90_000L
     private const val TRANSIENT_ERROR_COOLDOWN_MS = 20_000L
 
@@ -1894,10 +1902,10 @@ object VisionAdvisorClient {
                 depthLayerCue = depthJob.await().second
                 offlineBrief = briefJob.await()
 
-                // Stage 2: Hidden Context-Aware Telemetry Injection into Gemma-4-E2B
-                // Feed live YOLO subject position/count, depth layer, gyro pitch/horizon tilt,
-                // and lighting score so Gemma-4-E2B produces razor-sharp, grounded coaching.
-                parallelVlmAdvice = if (vlmInstalled && context != null) {
+                // Stage 2: Launch Gemma-4-E2B on detached non-blocking executor with real sensor telemetry
+                // so blocking JNI never holds the coroutine past the 4.2s hard cap!
+                val vlmDeferred = kotlinx.coroutines.CompletableDeferred<OfflineVlmDirectorEngine.VlmDirectorAdvice?>()
+                if (vlmInstalled && context != null) {
                     val primaryDet = mlDetections.firstOrNull()
                     val posDesc = primaryDet?.let { d ->
                         val hPos = when {
@@ -1927,18 +1935,32 @@ object VisionAdvisorClient {
                             if (isIndonesian) "adegan $it" else "scene $it"
                         }
                     ).joinToString("; ")
-                    withContext(Dispatchers.IO) {
-                        withTimeoutOrNull(6_000L) {
-                            OfflineVlmDirectorEngine.describeAndDirectOffline(
-                                context = context,
-                                bitmap = uprightBitmap,
-                                isIndonesian = isIndonesian,
-                                subjectHint = primaryDet?.label ?: scoutCandidate?.subjectName,
-                                telemetryHint = telemetrySummary
-                            )
+                    val vlmSubject = primaryDet?.label ?: scoutCandidate?.subjectName
+                    val safeCopy = runCatching { uprightBitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+                    if (safeCopy != null) {
+                        detachedVlmExecutor.execute {
+                            val res = try {
+                                OfflineVlmDirectorEngine.describeAndDirectOffline(
+                                    context = context,
+                                    bitmap = safeCopy,
+                                    isIndonesian = isIndonesian,
+                                    subjectHint = vlmSubject,
+                                    telemetryHint = telemetrySummary
+                                )
+                            } catch (_: Throwable) {
+                                null
+                            } finally {
+                                runCatching { if (!safeCopy.isRecycled) safeCopy.recycle() }
+                            }
+                            vlmDeferred.complete(res)
                         }
+                    } else {
+                        vlmDeferred.complete(null)
                     }
-                } else null
+                } else {
+                    vlmDeferred.complete(null)
+                }
+                parallelVlmAdvice = withTimeoutOrNull(4_200L) { vlmDeferred.await() }
             }
 
             val perspectiveCue = listOf(perspectiveHint?.promptCue.orEmpty(), depthLayerCue, offlineBrief?.promptBlock.orEmpty(), avoidRejectCue)
@@ -2020,10 +2042,11 @@ object VisionAdvisorClient {
                 lighting
             )
 
-            // Stage 2: Background Free Cloud AI Coaching & Refinement via apiii-xrina.my.id
+            // Stage 2: Cloud AI bonus ONLY when offline VLM didn't already answer (saves 4-6s immediately!),
+            // capped via true non-blocking CompletableDeferred so slow networks never stall scanning past ~5.5s.
             var localVlmAdvice: OfflineVlmDirectorEngine.VlmDirectorAdvice? = null
-            val cloudBudgetMs = if (vlmCoaching.isNotBlank()) 1_800L else GLOBAL_AI_DEADLINE_MS
-            val onlineResult = withTimeoutOrNull(cloudBudgetMs) {
+            val cloudBudgetMs = if (vlmCoaching.isNotBlank()) 0L else 1_600L
+            val onlineResult = if (cloudBudgetMs <= 0L) null else withTimeoutOrNull(cloudBudgetMs) {
                 val publicUrl = uploadTemporaryImageFast(jpegBytes)
                 if (publicUrl == null) return@withTimeoutOrNull null
                 val vlmLocal: OfflineVlmDirectorEngine.VlmDirectorAdvice? = null

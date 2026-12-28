@@ -2917,6 +2917,7 @@ fun CameraActiveScreen(
         }
         val launchGhostPicker: () -> Unit = {
             runCatching {
+                eu.indukto.zoombox.ai.ProCameraPrefs.suppressAutoKillForSystemPicker = true
                 ghostPickerLauncher.launch(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                 )
@@ -3162,15 +3163,9 @@ fun CameraActiveScreen(
                             if (aiFramingState.soundFxEnabled) {
                                 aiScope.launch { AiSoundFx.playTick() }
                             }
-                            if (tapped != null) {
-                                if (anchoredFraming.suggestedEv != 0f) {
-                                    runCatching { viewModel.setExposure(anchoredFraming.suggestedEv.coerceIn(-2.0f, 2.0f)) }
-                                }
-                                val tapZoom = anchoredFraming.activeAngle.zoom
-                                if (!isFrontCamera && tapZoom > 1.04f) {
-                                    runCatching { viewModel.setZoom(tapZoom.coerceIn(1.0f, 6.0f)) }
-                                }
-                            } else if (!isFrontCamera) {
+                            // Keep wide 1x during ALIGN_CAMERA for both auto-AI and manual pick-subject:
+                            // the white ZoomBox frame only zooms AFTER the user aligns '+' into the yellow box (LOCKED).
+                            if (!isFrontCamera) {
                                 runCatching { viewModel.setZoom(1.0f) }
                             }
                             val lensEnhancedFraming = VisionAdvisorClient.computeSmartLensSuggestion(
@@ -4268,14 +4263,10 @@ fun CameraActiveScreen(
                         emphasisMode = aiFramingState.emphasisMode,
                         embedding = DINOv2SemanticEngine.getRecentSceneEmbedding()
                     )
-                    // v6.8.0 Auto-apply AI-recommended exposure (EV) & zoom for manual box;
-                    // keep color filter look as a clickable suggestion pill in the overlay.
-                    if (lensEnhancedManual.suggestedEv != 0f) {
-                        runCatching { viewModel.setExposure(lensEnhancedManual.suggestedEv.coerceIn(-2.0f, 2.0f)) }
-                    }
-                    val recZoom = lensEnhancedManual.activeAngle.zoom
-                    if (!isFrontCamera && recZoom > 1.04f) {
-                        runCatching { viewModel.setZoom(recZoom.coerceIn(1.0f, 6.0f)) }
+                    // Keep wide 1x during ALIGN_CAMERA for Draw Your Frame too:
+                    // wait until the user aims '+' into the yellow box (LOCKED) before shrinking/zooming the white frame.
+                    if (!isFrontCamera) {
+                        runCatching { viewModel.setZoom(1.0f) }
                     }
                     aiResultShownAtMs = System.currentTimeMillis()
                     aiLockedInSession = false
@@ -5589,7 +5580,7 @@ fun CameraActiveScreen(
                                 onClick = {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     showFeatureHubSheet = false
-                                    colorDnaPickerLauncher.launch("image/*")
+                                    eu.indukto.zoombox.ai.ProCameraPrefs.suppressAutoKillForSystemPicker = true; colorDnaPickerLauncher.launch("image/*")
                                 }
                             )
                             FeatureHubTile(

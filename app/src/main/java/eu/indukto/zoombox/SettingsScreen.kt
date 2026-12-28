@@ -841,6 +841,7 @@ private fun SettingsContent(
                                             enabled = !isImportingRefs,
                                             onClick = {
                                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                eu.indukto.zoombox.ai.ProCameraPrefs.suppressAutoKillForSystemPicker = true
                                                 refPhotoPicker.launch("image/*")
                                             }
                                         ) {
@@ -911,6 +912,40 @@ private fun SettingsContent(
                                     onCheckedChange = { enabled ->
                                         dualSaveAiCrop = enabled
                                         eu.indukto.zoombox.ai.ProCameraPrefs.setDualSaveAiCropEnabled(context, enabled)
+                                    }
+                                )
+                            },
+                            colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+                        )
+                        CardDivider()
+                        var autoForceStop by remember {
+                            mutableStateOf(eu.indukto.zoombox.ai.ProCameraPrefs.isAutoForceStopEnabled(context))
+                        }
+                        ListItem(
+                            headlineContent = {
+                                Text(
+                                    if (isIndonesian) "Auto-Tutup Bersih Saat Keluar"
+                                    else "Auto Force-Stop on Exit",
+                                    style = MaterialTheme.typography.bodyLarge
+                                )
+                            },
+                            supportingContent = {
+                                Text(
+                                    if (isIndonesian) {
+                                        "Langsung hentikan proses & kosongkan RAM 1,8 detik setelah aplikasi ditutup agar HP tetap adem dan hemat RAM."
+                                    } else {
+                                        "Automatically terminates the process and frees all AI RAM 1.8s after leaving the app to keep RAM free and prevent background heat."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            },
+                            trailingContent = {
+                                Switch(
+                                    checked = autoForceStop,
+                                    onCheckedChange = { enabled ->
+                                        autoForceStop = enabled
+                                        eu.indukto.zoombox.ai.ProCameraPrefs.setAutoForceStopEnabled(context, enabled)
                                     }
                                 )
                             },

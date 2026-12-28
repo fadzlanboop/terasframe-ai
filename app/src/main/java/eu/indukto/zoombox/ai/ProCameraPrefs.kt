@@ -13,6 +13,30 @@ import android.os.VibratorManager
 object ProCameraPrefs {
     private const val PREFS_NAME = "terasframe_pro_prefs"
     private const val KEY_DUAL_SAVE_AI_CROP = "dual_save_ai_crop"
+    private const val KEY_AUTO_FORCE_STOP = "auto_force_stop_on_close"
+
+    @Volatile
+    var suppressAutoKillForSystemPicker: Boolean = false
+
+    fun isAutoForceStopEnabled(context: Context?): Boolean {
+        if (context == null) return true
+        return runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_AUTO_FORCE_STOP, true)
+        }.getOrDefault(true)
+    }
+
+    fun setAutoForceStopEnabled(context: Context?, enabled: Boolean) {
+        if (context == null) return
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_AUTO_FORCE_STOP, enabled)
+                .apply()
+        }
+    }
 
     fun isDualSaveAiCropEnabled(context: Context?): Boolean {
         if (context == null) return false

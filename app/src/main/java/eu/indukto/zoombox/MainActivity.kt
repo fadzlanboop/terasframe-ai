@@ -27,6 +27,53 @@ class MainActivity : ComponentActivity() {
   @Volatile
   private var volumeShutterInterceptor: VolumeKeyInterceptor? = null
 
+  private val autoKillHandler = android.os.Handler(android.os.Looper.getMainLooper())
+  private var pendingAutoKillRunnable: Runnable? = null
+
+  private fun cancelPendingAutoKill() {
+    pendingAutoKillRunnable?.let { autoKillHandler.removeCallbacks(it) }
+    pendingAutoKillRunnable = null
+  }
+
+  override fun onStart() {
+    super.onStart()
+    cancelPendingAutoKill()
+  }
+
+  override fun onResume() {
+    super.onResume()
+    cancelPendingAutoKill()
+    eu.indukto.zoombox.ai.ProCameraPrefs.suppressAutoKillForSystemPicker = false
+  }
+
+  override fun onStop() {
+    super.onStop()
+    if (isChangingConfigurations) return
+    if (eu.indukto.zoombox.ai.ProCameraPrefs.suppressAutoKillForSystemPicker) return
+    val isDownloadingVlm = eu.indukto.zoombox.ai.OfflineVlmDirectorEngine.state.value is
+      eu.indukto.zoombox.ai.OfflineVlmDirectorEngine.VlmDownloadState.Downloading
+    if (isDownloadingVlm) return
+
+    // Immediately free heavy AI RAM (Gemma-4-E2B / LiteRT-LM) whenever leaving the app
+    runCatching { eu.indukto.zoombox.ai.OfflineVlmDirectorEngine.unloadEngineNow() }
+
+    if (eu.indukto.zoombox.ai.ProCameraPrefs.isAutoForceStopEnabled(this)) {
+      cancelPendingAutoKill()
+      val killTask = Runnable {
+        if (eu.indukto.zoombox.ai.ProCameraPrefs.suppressAutoKillForSystemPicker) return@Runnable
+        val stillDownloading = eu.indukto.zoombox.ai.OfflineVlmDirectorEngine.state.value is
+          eu.indukto.zoombox.ai.OfflineVlmDirectorEngine.VlmDownloadState.Downloading
+        if (stillDownloading) return@Runnable
+        runCatching { finishAndRemoveTask() }
+        runCatching { android.os.Process.killProcess(android.os.Process.myPid()) }
+        runCatching { kotlin.system.exitProcess(0) }
+      }
+      pendingAutoKillRunnable = killTask
+      // 1.8s grace window so any final JPEG write finishes cleanly, then full process stop (0 MB RAM)
+      autoKillHandler.postDelayed(killTask, 1_800L)
+    }
+  }
+
   /**
    * Wires the volume hardware keys to the shutter while the camera screen is
    * active. Called from [CameraUi]'s composition (a DisposableEffect keyed on

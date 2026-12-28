@@ -1313,28 +1313,8 @@ fun AiViewfinderOverlay(
         val containerW = maxWidth
         val containerH = maxHeight
 
-        // 00-A. AI Clutter Radar subtle edge highlight (only offending border(s), zero viewfinder clutter)
+        // 00-A. Clean Framed/GudoCam mode: zero colored edge strips on viewfinder borders
         val clutter = aiState.clutterAlert
-        val showClutterEdges = (aiState.stage == AiFlowStage.ALIGN_CAMERA || aiState.stage == AiFlowStage.LOCKED) &&
-            aiState.clutterRadarEnabled && clutter.hasAlert
-        if (showClutterEdges) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val strip = 5.dp.toPx()
-                val warnCol = Color(0xCCFB7185)
-                if (clutter.leftEdge) {
-                    drawRect(color = warnCol, topLeft = Offset.Zero, size = Size(strip, size.height))
-                }
-                if (clutter.rightEdge) {
-                    drawRect(color = warnCol, topLeft = Offset(size.width - strip, 0f), size = Size(strip, size.height))
-                }
-                if (clutter.topEdge || clutter.poleBehindHead) {
-                    drawRect(color = warnCol, topLeft = Offset.Zero, size = Size(size.width, strip))
-                }
-                if (clutter.bottomEdge) {
-                    drawRect(color = warnCol, topLeft = Offset(0f, size.height - strip), size = Size(size.width, strip))
-                }
-            }
-        }
 
         // 00-B. Single-Slot Smart AI Coach Pill (Priority: Predictive Moment > Clutter Radar > Lighting Coach)
         val activeStageForCoach = aiState.stage == AiFlowStage.ALIGN_CAMERA || aiState.stage == AiFlowStage.LOCKED
@@ -1668,24 +1648,19 @@ fun AiViewfinderOverlay(
                     }
                 }
 
-                // Soft outer cyan/iridescent aura
-                drawRoundRect(
-                    brush = LockGlowBrush,
-                    topLeft = Offset(fl, ft),
-                    size = Size(fw, fh),
-                    cornerRadius = CornerRadius(corner, corner),
-                    style = Stroke(width = (6.dp.toPx() - 2.dp.toPx() * expandT)),
-                    alpha = 0.32f
-                )
-                // Crisp luminous iridescent frame border
-                val strokePx = (3.4.dp.toPx() - 0.6.dp.toPx() * expandT)
-                drawRoundRect(
-                    brush = LockGlowBrush,
-                    topLeft = Offset(fl + strokePx / 2f, ft + strokePx / 2f),
-                    size = Size((fw - strokePx).coerceAtLeast(1f), (fh - strokePx).coerceAtLeast(1f)),
-                    cornerRadius = CornerRadius(corner, corner),
-                    style = Stroke(width = strokePx)
-                )
+                // Clean Framed/GudoCam solid yellow frame during zoom expand — fades out completely once zoomed (zero rainbow AI glow!)
+                val frameAlpha = (1f - expandT).coerceIn(0f, 1f)
+                if (frameAlpha > 0.02f) {
+                    val strokePx = 2.4.dp.toPx()
+                    drawRoundRect(
+                        color = AccentYellow,
+                        topLeft = Offset(fl + strokePx / 2f, ft + strokePx / 2f),
+                        size = Size((fw - strokePx).coerceAtLeast(1f), (fh - strokePx).coerceAtLeast(1f)),
+                        cornerRadius = CornerRadius(corner, corner),
+                        style = Stroke(width = strokePx),
+                        alpha = frameAlpha
+                    )
+                }
             }
         }
 
@@ -2158,32 +2133,13 @@ fun AiViewfinderOverlay(
                         )
                     }
 
-                    // Soft warm outer glow halo around the yellow frame
-                    drawRoundRect(
-                        color = frameColor.copy(alpha = if (isInsideTarget) 0.36f else 0.24f),
-                        topLeft = Offset(topLeft.x - 3.dp.toPx(), topLeft.y - 3.dp.toPx()),
-                        size = Size(boxW + 6.dp.toPx(), boxH + 6.dp.toPx()),
-                        cornerRadius = CornerRadius(cornerPx + 2.dp.toPx(), cornerPx + 2.dp.toPx()),
-                        style = Stroke(width = 9.dp.toPx())
-                    )
-
-                    // Subtle translucent fill when locked inside the frame
-                    if (isInsideTarget) {
-                        drawRoundRect(
-                            color = LevelGreen.copy(alpha = 0.12f),
-                            topLeft = topLeft,
-                            size = boxSize,
-                            cornerRadius = CornerRadius(cornerPx, cornerPx)
-                        )
-                    }
-
-                    // Main thick crisp yellow (or green when locked) rounded frame border
+                    // Crisp, minimalist Framed/GudoCam rounded frame border (zero fuzzy glow halo)
                     drawRoundRect(
                         color = frameColor,
                         topLeft = topLeft,
                         size = boxSize,
                         cornerRadius = CornerRadius(cornerPx, cornerPx),
-                        style = Stroke(width = if (isInsideTarget) 4.4.dp.toPx() else 3.8.dp.toPx())
+                        style = Stroke(width = if (isInsideTarget) 3.0.dp.toPx() else 2.6.dp.toPx())
                     )
                     }
 
@@ -2389,16 +2345,10 @@ fun AiViewfinderOverlay(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(16.dp))
-                        .background(Color(0xAD151E2B))
+                        .background(Color(0xB80E1015))
                         .border(
-                            width = 1.dp,
-                            brush = Brush.linearGradient(
-                                listOf(
-                                    Color(0x9938BDF8),
-                                    Color(0x66C084FC),
-                                    Color(0x44FFFFFF)
-                                )
-                            ),
+                            width = 0.75.dp,
+                            color = Color.White.copy(alpha = 0.14f),
                             shape = RoundedCornerShape(16.dp)
                         )
                         .padding(horizontal = 12.dp, vertical = 8.dp)
