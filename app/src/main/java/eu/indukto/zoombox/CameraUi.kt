@@ -3510,10 +3510,24 @@ fun CameraActiveScreen(
         var lensMorphCover by remember { mutableStateOf<ImageBitmap?>(null) }
         val lensMorphScale = remember { androidx.compose.animation.core.Animatable(1.0f) }
         val lensMorphAlpha = remember { androidx.compose.animation.core.Animatable(0.0f) }
+        val livePreviewMorphScale = remember { androidx.compose.animation.core.Animatable(1.0f) }
+        val latestActiveCameraForMorph by androidx.compose.runtime.rememberUpdatedState(activeCamera)
         LaunchedEffect(selectedLensRole, isFrontCamera) {
             val prevRole = prevLensRoleForMorph
             prevLensRoleForMorph = selectedLensRole
             if (isFrontCamera || prevRole == selectedLensRole) return@LaunchedEffect
+            val oldCameraRef = latestActiveCameraForMorph
+            // If native logical multi-cam supports minZoomRatio <= 0.65f, CameraPreviewView animates
+            // real hardware setZoomRatio() directly on the live feed — skip snapshot cover completely!
+            val nativeLogicalUw = (oldCameraRef?.cameraInfo?.zoomState?.value?.minZoomRatio ?: 1.0f) <= 0.65f &&
+                (prevRole == LensRole.PRIMARY || prevRole == LensRole.ULTRA_WIDE) &&
+                (selectedLensRole == LensRole.PRIMARY || selectedLensRole == LensRole.ULTRA_WIDE)
+            if (nativeLogicalUw) {
+                lensMorphCover = null
+                lensMorphAlpha.snapTo(0.0f)
+                livePreviewMorphScale.snapTo(1.0f)
+                return@LaunchedEffect
+            }
             val snap = runCatching { snapshotProviderRef.value?.invoke()?.asImageBitmap() }.getOrNull()
             if (snap != null) {
                 val orderOf: (LensRole) -> Int = { r ->
@@ -3524,36 +3538,63 @@ fun CameraActiveScreen(
                     }
                 }
                 val zoomingIn = orderOf(selectedLensRole) > orderOf(prevRole)
-                // v8.5.11 Zero-Blink Optical Lens Transition (covers full ~420ms CameraX physical rebind
-                // on Galaxy A56 with smooth full-bleed zoom-in morph or steady 1.0x crossfade on zoom-out!)
-                val targetScale = when {
-                    prevRole == LensRole.ULTRA_WIDE && selectedLensRole == LensRole.PRIMARY -> 1.42f
-                    zoomingIn -> 1.24f
-                    else -> 1.0f
-                }
+                val uwMm = viewModel.lensCatalogResult?.ultraWide?.equivFocalMm ?: 13.4f
+                val primMm = viewModel.lensCatalogResult?.primary?.equivFocalMm ?: 23.0f
+                val fovRatio = (primMm / uwMm).coerceIn(1.55f, 1.85f)
+                val smoothEase = androidx.compose.animation.core.CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+
+                // v8.6.4 True iPhone-Style FoV-Matched Optical Zoom Animation (.5x <-> 1x <-> Tele):
+                // - Zoom-in (.5x -> 1x): smoothly zooms the .5x view IN from 1.0x -> fovRatio (~1.72x, exact 1x FoV)
+                //   while 1x binds underneath, then crossfades seamlessly into the live 1x feed.
+                // - Zoom-out (1x -> .5x): pre-scales the incoming LIVE .5x viewfinder to fovRatio (~1.72x, matching 1x FoV!),
+                //   fades out the 1x cover as soon as .5x binds, and smoothly zooms the LIVE .5x feed OUT to 1.0x!
                 lensMorphCover = snap
-                lensMorphScale.snapTo(1.0f)
                 lensMorphAlpha.snapTo(1.0f)
                 if (zoomingIn) {
+                    val targetScale = if (prevRole == LensRole.ULTRA_WIDE && selectedLensRole == LensRole.PRIMARY) fovRatio else 1.32f
+                    livePreviewMorphScale.snapTo(1.0f)
+                    lensMorphScale.snapTo(1.0f)
                     lensMorphScale.animateTo(
                         targetValue = targetScale,
-                        animationSpec = androidx.compose.animation.core.tween(
-                            durationMillis = 260,
-                            easing = androidx.compose.animation.core.FastOutSlowInEasing
-                        )
+                        animationSpec = androidx.compose.animation.core.tween(durationMillis = 250, easing = smoothEase)
                     )
-                    kotlinx.coroutines.delay(220L)
+                    var waited = 0L
+                    while (latestActiveCameraForMorph === oldCameraRef && waited < 150L) {
+                        kotlinx.coroutines.delay(20L)
+                        waited += 20L
+                    }
+                    lensMorphAlpha.animateTo(
+                        targetValue = 0.0f,
+                        animationSpec = androidx.compose.animation.core.tween(durationMillis = 160, easing = smoothEase)
+                    )
                 } else {
-                    kotlinx.coroutines.delay(320L)
+                    val startLiveScale = if (prevRole == LensRole.PRIMARY && selectedLensRole == LensRole.ULTRA_WIDE) fovRatio else 1.32f
+                    lensMorphScale.snapTo(1.0f)
+                    livePreviewMorphScale.snapTo(startLiveScale)
+                    // Wait for the new .5x physical camera to finish binding (max 280ms)
+                    var waited = 0L
+                    while (latestActiveCameraForMorph === oldCameraRef && waited < 280L) {
+                        kotlinx.coroutines.delay(20L)
+                        waited += 20L
+                    }
+                    // Simultaneously fade out the 1x cover AND smoothly zoom the live .5x feed OUT from 1.72x -> 1.0x!
+                    kotlinx.coroutines.coroutineScope {
+                        launch {
+                            lensMorphAlpha.animateTo(
+                                targetValue = 0.0f,
+                                animationSpec = androidx.compose.animation.core.tween(durationMillis = 140, easing = smoothEase)
+                            )
+                        }
+                        launch {
+                            livePreviewMorphScale.animateTo(
+                                targetValue = 1.0f,
+                                animationSpec = androidx.compose.animation.core.tween(durationMillis = 270, easing = smoothEase)
+                            )
+                        }
+                    }
                 }
-                lensMorphAlpha.animateTo(
-                    targetValue = 0.0f,
-                    animationSpec = androidx.compose.animation.core.tween(
-                        durationMillis = 220,
-                        easing = androidx.compose.animation.core.LinearOutSlowInEasing
-                    )
-                )
                 lensMorphCover = null
+                livePreviewMorphScale.snapTo(1.0f)
             }
         }
 
@@ -3702,6 +3743,15 @@ fun CameraActiveScreen(
         // Live preview leaf (collects exposure/temperature/tint in its own
         // scope so slider ticks don't recompose this screen — see NOTE on the
         // removed collects above).
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    val s = livePreviewMorphScale.value
+                    scaleX = s
+                    scaleY = s
+                }
+        ) {
         LiveViewfinderPreview(
             viewModel = viewModel,
             activeLookId = activeLookId,
@@ -3767,6 +3817,7 @@ fun CameraActiveScreen(
             onZoomOvershoot = { zoomOvershoot.value = it },
             onSnapshotProviderReady = { snapshotProviderRef.value = it }
         )
+        }
 
         // Low-Light Hand-Stability Warning (triggers only when dim + shaking, disappears immediately when steady)
         val showLowLightWarning = selectedPhoto == null &&

@@ -627,6 +627,35 @@ fun CameraPreviewView(
         }
 
 
+        // v8.6.4 True iPhone-Style Seamless Logical Multi-Cam Zoom (0.5x <-> 1.0x):
+        // If the currently bound rear logical camera natively supports ultrawide zoom (minZoomRatio <= 0.65f),
+        // smoothly animate CameraControl.setZoomRatio() on the SAME camera session without unbinding!
+        val existingCam = camera
+        val existingMinZoom = existingCam?.cameraInfo?.zoomState?.value?.minZoomRatio ?: 1.0f
+        if (!isFrontCamera &&
+            existingCam != null &&
+            activeExtension == CaptureExtension.NONE &&
+            existingMinZoom <= 0.65f &&
+            (selectedLensRole == LensRole.ULTRA_WIDE || selectedLensRole == LensRole.PRIMARY)
+        ) {
+            val targetZ = if (selectedLensRole == LensRole.ULTRA_WIDE) {
+                existingMinZoom.coerceIn(0.5f, 0.65f)
+            } else 1.0f
+            val startZ = existingCam.cameraInfo.zoomState.value?.zoomRatio ?: 1.0f
+            if (kotlin.math.abs(startZ - targetZ) > 0.02f) {
+                val anim = Animatable(startZ)
+                anim.animateTo(
+                    targetValue = targetZ,
+                    animationSpec = tween(durationMillis = 260, easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f))
+                ) {
+                    runCatching { existingCam.cameraControl.setZoomRatio(value) }
+                }
+            } else {
+                runCatching { existingCam.cameraControl.setZoomRatio(targetZ) }
+            }
+            return@LaunchedEffect
+        }
+
         var didBind = false
         try {
             if (isFrontCamera) {
@@ -825,6 +854,25 @@ fun CameraPreviewView(
     var tapMeterSliderSupported by remember { mutableStateOf(false) }
     val tapRingScale = remember { Animatable(1f) }
 
+    var lastLensRoleForAeMatch by remember { mutableStateOf(selectedLensRole) }
+    var preSwitchFrameLuma by remember { mutableFloatStateOf(-1f) }
+
+    LaunchedEffect(selectedLensRole, isFrontCamera) {
+        if (!isFrontCamera && selectedLensRole != lastLensRoleForAeMatch) {
+            val outgoingBmp = runCatching {
+                if (currentBoundFiltered == true && !currentStockFallback) {
+                    lutPreviewView.bitmap ?: normalPreviewView.bitmap
+                } else {
+                    normalPreviewView.bitmap ?: lutPreviewView.bitmap
+                }
+            }.getOrNull()
+            preSwitchFrameLuma = if (outgoingBmp != null) {
+                analyzeTapSpotLuminance(outgoingBmp, 0.50f, 0.50f).frameLuma
+            } else -1f
+            lastLensRoleForAeMatch = selectedLensRole
+        }
+    }
+
     LaunchedEffect(camera) {
         hardwareTapEvIndex = 0
         tapMeterOffset = null
@@ -833,11 +881,50 @@ fun CameraPreviewView(
         manualTapOverride = false
         tapMeterEvFraction = 0.5f
         tapMeterSliderSupported = false
-        camera?.let { c ->
-            try { c.cameraControl.setZoomRatio(1.0f) }
-            catch (e: Exception) { Log.e("CameraPreviewView", "Error resetting zoom", e) }
-            try { c.cameraControl.setExposureCompensationIndex(0) }
-            catch (_: Exception) {}
+        val activeCam = camera ?: return@LaunchedEffect
+        try { activeCam.cameraControl.setZoomRatio(1.0f) }
+        catch (e: Exception) { Log.e("CameraPreviewView", "Error resetting zoom", e) }
+        try { activeCam.cameraControl.setExposureCompensationIndex(0) }
+        catch (_: Exception) {}
+
+        // v8.6.3 Cross-Lens Exposure Consistency (.5x Ultrawide <-> 1x Primary):
+        // Compensates aperture/FoV metering jumps between physical sensors so brightness stays smooth.
+        val refLuma = preSwitchFrameLuma
+        preSwitchFrameLuma = -1f
+        if (refLuma in 0.06f..0.92f && !aiAutoMeterActive && !isFrontCamera) {
+            delay(220L)
+            if (!manualTapOverride && !tapMeterLocked && !aiAutoMeterActive) {
+                val newBmp = runCatching {
+                    if (currentBoundFiltered == true && !currentStockFallback) {
+                        lutPreviewView.bitmap ?: normalPreviewView.bitmap
+                    } else {
+                        normalPreviewView.bitmap ?: lutPreviewView.bitmap
+                    }
+                }.getOrNull()
+                if (newBmp != null) {
+                    runCatching {
+                        val expState = activeCam.cameraInfo.exposureState
+                        if (expState.isExposureCompensationSupported) {
+                            val newLuma = analyzeTapSpotLuminance(newBmp, 0.50f, 0.50f).frameLuma.coerceAtLeast(0.05f)
+                            val ratio = (refLuma / newLuma).coerceIn(0.45f, 2.2f)
+                            val evStops = (kotlin.math.ln(ratio.toDouble()) / kotlin.math.ln(2.0)).toFloat()
+                            if (kotlin.math.abs(evStops) >= 0.22f) {
+                                val step = expState.exposureCompensationStep.toFloat().coerceAtLeast(0.05f)
+                                val range = expState.exposureCompensationRange
+                                val dampedEv = (evStops * 0.65f).coerceIn(-0.9f, 0.9f)
+                                val targetIdx = kotlin.math.round(dampedEv / step).toInt()
+                                    .coerceIn(range.lower, range.upper)
+                                if (targetIdx != 0) {
+                                    hardwareTapEvIndex = targetIdx
+                                    val lim = currentEvRangeLimit.coerceIn(1.5f, 3.0f)
+                                    tapMeterEvFraction = (((targetIdx * step) / lim) * 0.5f + 0.5f).coerceIn(0f, 1f)
+                                    activeCam.cameraControl.setExposureCompensationIndex(targetIdx)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1057,7 +1144,7 @@ fun CameraPreviewView(
         }.getOrNull()
 
         val analysis = if (bmp != null) {
-            analyzeCinematicAiExposure(bmp, baseX, baseY, suggestedEv)
+            analyzeCinematicAiExposure(bmp, baseX, baseY, suggestedEv, exposureMood)
         } else null
 
         val meterX = (analysis?.meterX ?: baseX).coerceIn(0.10f, 0.90f)
@@ -1692,17 +1779,19 @@ private fun analyzeCinematicAiExposure(
     bmp: Bitmap,
     focusX: Float,
     focusY: Float,
-    suggestedEv: Float
+    suggestedEv: Float,
+    exposureMood: String = "ADAPTIVE"
 ): CinematicAiExposureAnalysis {
     val w = bmp.width.coerceAtLeast(1)
     val h = bmp.height.coerceAtLeast(1)
 
-    // Whole-frame luminance + shadow/highlight distribution
+    // Whole-frame luminance + shadow/bright area distribution
     val stepX = (w / 14).coerceAtLeast(1)
     val stepY = (h / 14).coerceAtLeast(1)
     var frameSum = 0.0
     var frameCnt = 0
     var shadowCnt = 0
+    var brightCnt = 0
     for (y in stepY / 2 until h step stepY) {
         for (x in stepX / 2 until w step stepX) {
             val px = bmp.getPixel(x, y)
@@ -1711,14 +1800,16 @@ private fun analyzeCinematicAiExposure(
                 0.114 * (px and 0xFF)) / 255.0
             frameSum += luma
             if (luma <= 0.25) shadowCnt++
+            if (luma >= 0.62) brightCnt++
             frameCnt++
         }
     }
     val fCnt = frameCnt.coerceAtLeast(1)
     val frameLuma = (frameSum / fCnt).toFloat().coerceIn(0f, 1f)
     val shadowFrac = (shadowCnt.toFloat() / fCnt.toFloat()).coerceIn(0f, 1f)
+    val brightFrac = (brightCnt.toFloat() / fCnt.toFloat()).coerceIn(0f, 1f)
 
-    // Probe primary target + zoom center + 4 inner-third zones
+    // Probe primary hero target + zoom center + 4 inner-third zones
     val probes = listOf(
         Pair(focusX.coerceIn(0.12f, 0.88f), focusY.coerceIn(0.12f, 0.88f)),
         Pair(0.50f, 0.50f),
@@ -1742,17 +1833,24 @@ private fun analyzeCinematicAiExposure(
         }
     }
 
-    // High-contrast window/outdoor scene: bright outdoor zone framed by dark room/foreground
-    val isWindowOrBacklit = suggestedEv <= 0.15f &&
+    // v8.6.2 Anti-Slit-Glare Guard:
+    // NEVER crush an indoor room to pitch black just because of tiny narrow window slits (brightFrac < 0.26f)!
+    // Only expose for the bright outdoor zone when:
+    //  (a) Gemma-4-E2B explicitly judged the outdoor/highlight view aesthetically worth highlighting (HIGHLIGHT_MOODY or EV <= -0.45), OR
+    //  (b) The bright outdoor view is genuinely substantial (brightFrac >= 0.26f) AND the AI hero focus itself sits on a bright zone (primaryStats.spotLuma >= 0.50f).
+    val aiExplicitlyChoseHighlight = exposureMood == "HIGHLIGHT_MOODY" || suggestedEv <= -0.45f
+    val brightAreaSubstantial = brightFrac >= 0.26f && primaryStats.spotLuma >= 0.50f
+    val isNarrowIndoorSlit = shadowFrac >= 0.55f && brightFrac < 0.26f && !aiExplicitlyChoseHighlight
+    val isWindowOrBacklit = !isNarrowIndoorSlit &&
+        suggestedEv <= 0.15f &&
+        (aiExplicitlyChoseHighlight || brightAreaSubstantial) &&
         brightestStats.spotLuma >= 0.56f &&
-        (brightestStats.highlightFrac >= 0.14f ||
-            (brightestStats.spotLuma - frameLuma >= 0.10f) ||
-            (shadowFrac >= 0.22f && brightestStats.spotLuma >= 0.52f))
+        (brightestStats.highlightFrac >= 0.14f || (brightestStats.spotLuma - frameLuma >= 0.12f))
 
-    // Shadow/indoor subject scene: AI specifically targets a dark subject against brighter surroundings
+    // Shadow/indoor subject scene: hero is indoors/dark (including rooms with narrow bright window slits)
     val isShadowSubject = !isWindowOrBacklit &&
-        primaryStats.spotLuma <= 0.34f &&
-        (frameLuma - primaryStats.spotLuma >= 0.08f || suggestedEv >= 0.25f)
+        (exposureMood == "SHADOW_LIFT" ||
+            (primaryStats.spotLuma <= 0.36f && (isNarrowIndoorSlit || frameLuma - primaryStats.spotLuma >= 0.08f || suggestedEv >= 0.25f)))
 
     return if (isWindowOrBacklit) {
         CinematicAiExposureAnalysis(

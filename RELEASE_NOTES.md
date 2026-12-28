@@ -1,3 +1,23 @@
+## v8.6.4 (2026-12-28)
+- **True iPhone-Style Smooth `0.5x ↔ 1x` Optical Zoom Animation (`CameraPreviewView.kt`, `CameraUi.kt`)**:
+  - **Path A (Logical Multi-Cam `minZoomRatio <= 0.65f`)**: Smoothly animates native `CameraControl.setZoomRatio(1.0x ↔ 0.5x)` at 60/120fps on the same live camera session with zero `unbindAll()` teardown and zero flash.
+  - **Path B (Physical Lens Fallback)**: Uses exact FoV-matched live-preview animation (`fovRatio = primMm / uwMm`, ~`1.72x`) — zooming `1x → 0.5x` smoothly pulls the **live `.5x` camera feed** out from `1.72x → 1.0x` with real full-bleed ultrawide pixels (zero black borders, zero snap), and zooming `0.5x → 1x` smoothly zooms in `1.0x → 1.72x` right into the matching `1x` FoV.
+  - Iconic `2x`/`3x` ZoomBox white framelines preserved 100% untouched.
+
+## v8.6.3 (2026-12-28)
+- **Fast Zero-Freeze `.5x ↔ 1x` Lens Transition (`PreviewSessionManager.kt`, `CameraUi.kt`)**:
+  - Removed the unconditional 80ms first-attempt bind delay (`RETRY_DELAYS_MS = [0, 90, 220]`), cutting physical lens switch latency on Samsung Exynos / Snapdragon while keeping MediaTek retries intact.
+  - Replaced static `320ms` frozen cover pause with continuous full-bleed optical pull-back (`1.12x → 1.0x`) on `1x → .5x` and zoom-in (`1.0x → 1.42x`) on `.5x → 1x`, synced directly to new CameraX lens bind completion.
+- **Cross-Lens Exposure Consistency (`CameraPreviewView.kt`)**:
+  - Measures outgoing frame luminance before switching lenses and applies a smooth damped hardware EV match (`±0.9 EV` cap) after the new lens binds so brightness no longer jumps abruptly between `.5x` and `1x`.
+  - Iconic `2x`/`3x` ZoomBox white framelines left 100% intact.
+
+## v8.6.2 (2026-12-28)
+- **Smarter Indoor vs. Outdoor Aesthetic Judgment & Anti-Slit-Glare Exposure**:
+  - **Anti-Slit-Glare Guard (`CameraPreviewView.kt`)**: Stopped hardware auto-exposure from blindly crushing indoor rooms to pitch black for narrow/small window slits (`brightFrac < 26%`). Outdoor highlight-moody exposure now triggers only when Gemma-4-E2B explicitly judges the outdoor view aesthetic OR the bright outdoor view is genuinely wide and targeted by the hero focus point.
+  - **Balanced Frame-Gap Gate (`VisionAdvisorClient.kt`)**: Tightened `hasNaturalFrameGap` (`centerLuma >= 95` & `meanLuma >= 58`, reduced blind score bias) so ordinary narrow window slits never hijack composition away from better indoor subjects.
+  - **Aesthetic Indoor-vs-Outdoor Reasoning (`OfflineVlmDirectorEngine.kt`)**: Upgraded Gemma-4-E2B prompt to weigh whether indoor subjects/mood or the outdoor view is genuinely more aesthetic before choosing focus & exposure mood.
+
 ## v8.6.1 (2026-12-28)
 - **Scenic-Aware Auto-Prediction + On-Demand Gemma-4-E2B (Battery-Smart)**:
   - Steady-camera background auto-prediction now includes full Scenic/Nature/Architecture domain mapping (`resolveScenicDomain`: monuments, temples/carvings, buildings, bridges, flowers, lakes, sea, swamp, mountains) alongside YOLO11m, DepthAnythingV2, EfficientNet-Lite2, DINOv2, M-LSD, and NIMA.

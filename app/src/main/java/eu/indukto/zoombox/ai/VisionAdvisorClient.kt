@@ -3147,19 +3147,20 @@ object VisionAdvisorClient {
         val isBlueHour = (meanBlue - meanRed) > 18f && meanLuma < 150f
         val isBacklit = (topLuma - centerLuma) > 58f && topLuma > 165f
         val isLowLight = meanLuma < 68f
-        val isWindowTunnelFrame = upperGapLuma > 105f &&
-            (upperGapLuma - sideEdgeLuma) > 32f &&
+        // v8.6.2 Require a genuinely wide, well-lit portal (centerLuma >= 95f & meanLuma >= 58f)
+        // so narrow bright window slits in a dark indoor room never hijack framing from indoor subjects!
+        val hasWideSubstantialOpening = centerLuma >= 95f && meanLuma >= 58f
+        val isWindowTunnelFrame = hasWideSubstantialOpening && upperGapLuma > 125f &&
+            (upperGapLuma - sideEdgeLuma) > 34f &&
             (upperGapLuma - topEdgeLuma) > 30f &&
             (upperGapLuma - bottomEdgeLuma) > 28f
-        val isArchDoorwayFrame = upperGapLuma > 108f &&
-            (upperGapLuma - sideEdgeLuma) > 32f &&
+        val isArchDoorwayFrame = hasWideSubstantialOpening && upperGapLuma > 125f &&
+            (upperGapLuma - sideEdgeLuma) > 34f &&
             (upperGapLuma - topEdgeLuma) > 28f
-        // Only trigger NATURAL_FRAME_GAP for genuine enclosed portals (dark top overhang + dark sides),
-        // NEVER for ordinary open sky sitting above trees/roofs!
-        val isSideFlankFrame = (upperGapLuma - sideEdgeLuma) > 38f &&
+        val isSideFlankFrame = hasWideSubstantialOpening && (upperGapLuma - sideEdgeLuma) > 40f &&
             (upperGapLuma - topEdgeLuma) > 32f &&
-            upperGapLuma > 110f &&
-            topEdgeLuma < 125f
+            upperGapLuma > 125f &&
+            topEdgeLuma < 120f
         val hasNaturalFrameGap = isWindowTunnelFrame || isArchDoorwayFrame || isSideFlankFrame
         val frameGapType = when {
             isWindowTunnelFrame -> "WINDOW_TUNNEL_FRAME"
@@ -3433,7 +3434,7 @@ object VisionAdvisorClient {
         val clutterRatio = (borderClutter / totalEnergy.coerceAtLeast(1.0)).toFloat()
         var score = 78f
         score += (thirdsRatio * 48f).coerceAtMost(12f)
-        if (lighting.hasNaturalFrameGap) score += 6f
+        if (lighting.hasNaturalFrameGap) score += 2f
         if (!lighting.isBacklit && !lighting.isLowLight) score += 4f
         if (subjectCount in 1..3) score += 3f
         score -= (clutterRatio * 22f).coerceAtMost(9f)

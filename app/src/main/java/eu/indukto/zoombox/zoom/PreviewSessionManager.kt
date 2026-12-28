@@ -102,7 +102,7 @@ class PreviewSessionManager(
          * lens switch. Tuned for Xiaomi/MediaTek V4L2 kernel-device-node
          * teardown latency. Three attempts: 80 ms → 200 ms → 400 ms.
          */
-        private val RETRY_DELAYS_MS = longArrayOf(80, 200, 400)
+        private val RETRY_DELAYS_MS = longArrayOf(0, 90, 220)
 
         /**
          * Cached ExtensionsManager. Resolved lazily and reused across binds;
@@ -376,7 +376,7 @@ class PreviewSessionManager(
         for ((index, delayMs) in retryDelays.withIndex()) {
             try {
                 cameraProvider.unbindAll()
-                delay(delayMs)
+                if (delayMs > 0L) delay(delayMs)
                 val camera = cameraProvider.bindToLifecycle(
                     lifecycleOwner,
                     selector,
