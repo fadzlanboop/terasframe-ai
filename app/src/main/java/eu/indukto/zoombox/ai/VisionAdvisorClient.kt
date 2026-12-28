@@ -110,7 +110,12 @@ object VisionAdvisorClient {
         val vlmTip = advice.coachingLine.trim()
         val chosenLookId = advice.recommendedLookId ?: base.recommendedLookId
         val chosenLookName = advice.recommendedLookName ?: base.recommendedLookName
-        val chosenEv = advice.suggestedEv?.coerceIn(-0.7f, 0.7f) ?: base.suggestedEv
+        val chosenEv = advice.suggestedEv?.coerceIn(-2.0f, 1.5f) ?: base.suggestedEv
+        val chosenTemp = advice.suggestedTemp?.coerceIn(-0.65f, 0.65f) ?: base.suggestedTemp
+        val chosenTint = advice.suggestedTint?.coerceIn(-0.30f, 0.30f) ?: base.suggestedTint
+        val chosenMood = advice.exposureMood?.takeIf { it.isNotBlank() } ?: base.exposureMood
+        val chosenFocusX = advice.heroFocusX ?: base.heroFocusX
+        val chosenFocusY = advice.heroFocusY ?: base.heroFocusY
         val updatedSubjects = if (!preserveBoxPosition && base.subjects.isNotEmpty()) {
             val sIdx = base.selectedSubjectIndex.coerceIn(0, base.subjects.lastIndex)
             base.subjects.mapIndexed { idx, subj ->
@@ -139,7 +144,8 @@ object VisionAdvisorClient {
                             )
                         }
                     }
-                    subj.copy(angles = newAngles)
+                    val upgradedName = advice.heroName?.takeIf { it.isNotBlank() } ?: subj.name
+                    subj.copy(name = upgradedName, angles = newAngles)
                 }
             }
         } else base.subjects
@@ -150,7 +156,12 @@ object VisionAdvisorClient {
             lightingNote = vlmTip.ifBlank { base.lightingNote },
             suggestedEv = chosenEv,
             recommendedLookId = chosenLookId,
-            recommendedLookName = chosenLookName
+            recommendedLookName = chosenLookName,
+            suggestedTemp = chosenTemp,
+            suggestedTint = chosenTint,
+            exposureMood = chosenMood,
+            heroFocusX = chosenFocusX,
+            heroFocusY = chosenFocusY
         )
         return merged.copy(guidelineType = resolveGudoGuideline(merged))
     }
@@ -239,14 +250,22 @@ object VisionAdvisorClient {
                         mlDetections.isEmpty() && geometry.isArchitecturalOrVertical && baseOfflineCat != SceneCategory.SKY -> SceneCategory.TREE_ARCH
                         else -> baseOfflineCat
                     }
+                    val scenicDomainBg = offlineBriefBg?.topSceneLabel?.takeIf { it.isNotBlank() }?.let { lbl ->
+                        OfflineVisionSemanticClassifier.resolveScenicDomain(
+                            listOf(OfflineVisionSemanticClassifier.Prediction(lbl, 1f))
+                        )
+                    }
                     val offlineNames = if (mlDetections.isNotEmpty()) {
                         mlDetections.map { det ->
                             if (det.label in setOf("Object", "Objek")) {
-                                if (isIndonesian) "Subjek Utama" else "Main Subject"
+                                scenicDomainBg?.let { if (isIndonesian) it.heroLabelId else it.heroLabelEn }
+                                    ?: if (isIndonesian) "Subjek Utama" else "Main Subject"
                             } else det.label
                         }
                     } else {
-                        val singleName = when {
+                        val singleName = scenicDomainBg?.let {
+                            if (isIndonesian) it.heroLabelId else it.heroLabelEn
+                        } ?: when {
                             lighting.hasNaturalFrameGap && offlineCategory != SceneCategory.OBJECT ->
                                 if (isIndonesian) "Bingkai Alami" else "Natural Frame"
                             offlineCategory == SceneCategory.TREE_ARCH -> if (isIndonesian) "Arsitektur & Garis" else "Architecture & Lines"
@@ -271,20 +290,33 @@ object VisionAdvisorClient {
                         mlDetections = mlDetections,
                         geometry = geometry
                     )
+                    val safeCeilingBg = predictSafeCrispZoomCeiling(lighting)
                     val framedOptimized = FramedCandidateCropEngine.optimizeOfflineFraming(
                         context = context,
                         bitmap = uprightBitmap,
                         result = offlineRes,
                         isOutdoorOrSkyStrong = lighting.topLuma > lighting.centerLuma + 22f || offlineCategory in setOf(SceneCategory.LANDSCAPE, SceneCategory.SKY, SceneCategory.TREE_ARCH),
-                        safeZoomCeiling = predictSafeCrispZoomCeiling(lighting),
+                        safeZoomCeiling = safeCeilingBg,
                         isIndonesian = isIndonesian
                     )
-                    val singleBest = selectSingleBestFrame(framedOptimized, isIndonesian, AiEmphasisMode.AUTO, context)
+                    val singleBestRaw = selectSingleBestFrame(framedOptimized, isIndonesian, AiEmphasisMode.AUTO, context)
+                    val singleBest = if (scenicDomainBg != null) {
+                        singleBestRaw.copy(
+                            recommendedLookId = if (singleBestRaw.recommendedLookId == "normal") scenicDomainBg.preferredLookId else singleBestRaw.recommendedLookId,
+                            recommendedLookName = if (singleBestRaw.recommendedLookId == "normal") scenicDomainBg.preferredLookName else singleBestRaw.recommendedLookName,
+                            suggestedTemp = scenicDomainBg.suggestedTemp,
+                            suggestedTint = scenicDomainBg.suggestedTint,
+                            exposureMood = scenicDomainBg.exposureMood
+                        )
+                    } else singleBestRaw
                     val screenReady = remapLookaheadToFullScreen(
                         mapResultToScreenCoords(singleBest, orientationSnapDeg),
                         lookahead,
                         lighting
                     )
+                    // v8.6.1 Scenic-Aware Auto-Prediction (All Local Models, Zero Background Gemma Battery Drain):
+                    // Keeps YOLO11m + DepthAnythingV2 + EfficientNet Scenic Domain + DINOv2 + M-LSD + NIMA
+                    // warm & ready in background; Gemma-4-E2B activates strictly when the user taps AI!
                     predictiveCache = PredictiveSnapshot(
                         screenResult = screenReady,
                         mlDetections = mlDetections,
@@ -2041,18 +2073,23 @@ object VisionAdvisorClient {
                 directorPreset == AiDirectorPreset.AUTO && emphasisMode == AiEmphasisMode.AUTO
             ) {
                 val cached = predictiveCache
+                val vlmReadyForFullPass = context != null && OfflineVlmDirectorEngine.isModelReady(context)
+                val cachedHasVlm = cached?.screenResult?.sourceMode?.contains("VLM", ignoreCase = true) == true
+                val cacheTtlMs = if (cachedHasVlm) 10_000L else 4_500L
                 if (cached != null &&
-                    startMs - cached.timestampMs <= 4_500L &&
+                    (!vlmReadyForFullPass || cachedHasVlm) &&
+                    startMs - cached.timestampMs <= cacheTtlMs &&
                     cached.orientationSnapDeg == orientationSnapDeg &&
-                    kotlin.math.abs(cached.zoom - currentZoom) <= 0.18f &&
-                    kotlin.math.abs(cached.yaw - anchorYaw) <= 7.5f &&
-                    kotlin.math.abs(cached.pitch - anchorPitch) <= 7.5f
+                    kotlin.math.abs(cached.zoom - currentZoom) <= 0.20f &&
+                    kotlin.math.abs(cached.yaw - anchorYaw) <= 8.0f &&
+                    kotlin.math.abs(cached.pitch - anchorPitch) <= 8.0f
                 ) {
                     return@runCatching cached.screenResult.copy(
                         anchorYaw = anchorYaw,
                         anchorPitch = anchorPitch
                     )
                 }
+
             }
 
             val lookahead = buildLookaheadCrop(bitmap, currentZoom)
@@ -2267,14 +2304,22 @@ object VisionAdvisorClient {
                 mlDetections.isEmpty() && geometry.isArchitecturalOrVertical && baseOfflineCat != SceneCategory.SKY -> SceneCategory.TREE_ARCH
                 else -> baseOfflineCat
             }
+            val scenicDomain = offlineBrief?.topSceneLabel?.takeIf { it.isNotBlank() }?.let { lbl ->
+                OfflineVisionSemanticClassifier.resolveScenicDomain(
+                    listOf(OfflineVisionSemanticClassifier.Prediction(lbl, 1f))
+                )
+            }
             val offlineNames = if (mlDetections.isNotEmpty()) {
                 mlDetections.map { det ->
                     if (det.label in setOf("Object", "Objek")) {
-                        if (isIndonesian) "Subjek Utama" else "Main Subject"
+                        scenicDomain?.let { if (isIndonesian) it.heroLabelId else it.heroLabelEn }
+                            ?: if (isIndonesian) "Subjek Utama" else "Main Subject"
                     } else det.label
                 }
             } else {
-                val singleName = when {
+                val singleName = scenicDomain?.let {
+                    if (isIndonesian) it.heroLabelId else it.heroLabelEn
+                } ?: when {
                     lighting.hasNaturalFrameGap && offlineCategory != SceneCategory.OBJECT ->
                         if (isIndonesian) "Bingkai Alami" else "Natural Frame"
                     offlineCategory == SceneCategory.TREE_ARCH -> if (isIndonesian) "Arsitektur & Garis" else "Architecture & Lines"
@@ -2316,11 +2361,16 @@ object VisionAdvisorClient {
                 onlinePrior.recommendedLookName
             } else offlineWithGem.recommendedLookName
             val vlmCoaching = parallelVlmAdvice?.coachingLine?.trim().orEmpty()
+            val domainLookId = if (inheritedLookId == "normal" && scenicDomain != null) scenicDomain.preferredLookId else inheritedLookId
+            val domainLookName = if (domainLookId != inheritedLookId && scenicDomain != null) scenicDomain.preferredLookName else inheritedLookName
             val baseWithPrior = offlineWithGem.copy(
                 sourceMode = if (onlinePrior != null && offlineWithGem.lightingNote.isBlank()) "AI+PRIOR" else "AI",
                 lightingNote = offlineWithGem.lightingNote.ifBlank { onlinePrior?.lightingNote.orEmpty() },
-                recommendedLookId = inheritedLookId,
-                recommendedLookName = inheritedLookName
+                recommendedLookId = domainLookId,
+                recommendedLookName = domainLookName,
+                suggestedTemp = scenicDomain?.suggestedTemp ?: offlineWithGem.suggestedTemp,
+                suggestedTint = scenicDomain?.suggestedTint ?: offlineWithGem.suggestedTint,
+                exposureMood = scenicDomain?.exposureMood ?: offlineWithGem.exposureMood
             )
             // v8.5.8 Let Gemma-4-E2B actively control Composition Rule, Angle, Zoom, EV, Film LUT, & Coaching!
             val instantOfflineStage1 = if (parallelVlmAdvice != null) {

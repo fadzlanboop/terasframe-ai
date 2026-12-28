@@ -258,6 +258,10 @@ fun CameraPreviewView(
     useFilteredPreview: Boolean = true,
     aiLiveHardwareZoom: Float = 1.0f,
     aiFocusTarget: Pair<Float, Float>? = null,
+    aiAutoMeterActive: Boolean = false,
+    aiAutoMeterNonce: Int = 0,
+    aiSuggestedEv: Float = 0f,
+    aiExposureMood: String = "ADAPTIVE",
     onZoomChanged: (Float) -> Unit,
     onZoomTick: () -> Unit = {},
     // Visual rubber-band overshoot in zoom-ratio units (0 when settled).
@@ -816,6 +820,7 @@ fun CameraPreviewView(
     var tapMeterNonce by remember { mutableIntStateOf(0) }
     var hardwareTapEvIndex by remember { mutableIntStateOf(0) }
     var tapMeterLocked by remember { mutableStateOf(false) }
+    var manualTapOverride by remember { mutableStateOf(false) }
     var tapMeterEvFraction by remember { mutableFloatStateOf(0.5f) }
     var tapMeterSliderSupported by remember { mutableStateOf(false) }
     val tapRingScale = remember { Animatable(1f) }
@@ -825,6 +830,7 @@ fun CameraPreviewView(
         tapMeterOffset = null
         tapMeterEvLabel = null
         tapMeterLocked = false
+        manualTapOverride = false
         tapMeterEvFraction = 0.5f
         tapMeterSliderSupported = false
         camera?.let { c ->
@@ -961,6 +967,7 @@ fun CameraPreviewView(
     fun applyManualTapEvFraction(newFrac: Float) {
         val activeCam = currentCamera ?: return
         val clampedFrac = newFrac.coerceIn(0f, 1f)
+        manualTapOverride = true
         tapMeterEvFraction = clampedFrac
         runCatching {
             val expState = activeCam.cameraInfo.exposureState
@@ -985,13 +992,16 @@ fun CameraPreviewView(
         }
     }
 
-    // Automatic AI Subject AF/AE/AWB Metering Coupling (Framed & GudoCam style):
-    // When AI locks onto a subject box, fire CameraX FocusMeteringAction directly at
-    // the subject center unless the user has manually locked tap exposure.
-    LaunchedEffect(aiFocusTarget, currentCamera) {
+    val currentAiFocusTarget by rememberUpdatedState(aiFocusTarget)
+    val currentAiSuggestedEv by rememberUpdatedState(aiSuggestedEv)
+    val currentAiExposureMood by rememberUpdatedState(aiExposureMood)
+
+    // Pre-lock AI Subject AF/AE tracking while user aligns the yellow box
+    LaunchedEffect(aiFocusTarget, aiAutoMeterActive, currentCamera) {
+        if (aiAutoMeterActive) return@LaunchedEffect
         val target = aiFocusTarget ?: return@LaunchedEffect
         val activeCam = currentCamera ?: return@LaunchedEffect
-        if (tapMeterLocked) return@LaunchedEffect
+        if (tapMeterLocked || manualTapOverride) return@LaunchedEffect
         val nx = target.first.coerceIn(0.08f, 0.92f)
         val ny = target.second.coerceIn(0.08f, 0.92f)
         runCatching {
@@ -1006,6 +1016,133 @@ fun CameraPreviewView(
         }
     }
 
+    // v8.5.13 Zero-Tap Cinematic AI Auto-Focus & Hardware Auto-Exposure:
+    // Fires automatically when AI locks/zooms AND whenever 'Perbesar' is pressed.
+    // Detects high-contrast indoor-to-outdoor window/backlit scenes vs shadow subjects
+    // and sets REAL hardware sensor EV compensation (recovering sky/outdoor detail with
+    // cinematic dark foreground framing) without requiring any manual tap.
+    // Manual tap or EV slider immediately overrides and stays locked until AI is dismissed.
+    LaunchedEffect(aiAutoMeterActive, aiAutoMeterNonce, currentCamera) {
+        val activeCam = currentCamera ?: return@LaunchedEffect
+        if (!aiAutoMeterActive) {
+            if (!manualTapOverride && hardwareTapEvIndex != 0) {
+                hardwareTapEvIndex = 0
+                tapMeterEvFraction = 0.5f
+                runCatching {
+                    activeCam.cameraControl.setExposureCompensationIndex(0)
+                    activeCam.cameraControl.cancelFocusAndMetering()
+                }
+            }
+            manualTapOverride = false
+            return@LaunchedEffect
+        }
+        if (manualTapOverride || tapMeterLocked) return@LaunchedEffect
+
+        // Wait briefly for auto-zoom / 'Perbesar' / lens switch to settle on the zoomed crop
+        delay(320L)
+        if (manualTapOverride || tapMeterLocked) return@LaunchedEffect
+
+        val target = currentAiFocusTarget ?: Pair(0.50f, 0.50f)
+        val baseX = target.first.coerceIn(0.10f, 0.90f)
+        val baseY = target.second.coerceIn(0.10f, 0.90f)
+        val suggestedEv = currentAiSuggestedEv
+        val exposureMood = currentAiExposureMood
+
+        val bmp = runCatching {
+            if (currentBoundFiltered == true && !currentStockFallback) {
+                lutPreviewView.bitmap ?: normalPreviewView.bitmap
+            } else {
+                normalPreviewView.bitmap ?: lutPreviewView.bitmap
+            }
+        }.getOrNull()
+
+        val analysis = if (bmp != null) {
+            analyzeCinematicAiExposure(bmp, baseX, baseY, suggestedEv)
+        } else null
+
+        val meterX = (analysis?.meterX ?: baseX).coerceIn(0.10f, 0.90f)
+        val meterY = (analysis?.meterY ?: baseY).coerceIn(0.10f, 0.90f)
+
+        // 1. Fire tight hardware Spot AF + AE + AWB directly onto the AI target
+        runCatching {
+            val factory = SurfaceOrientedMeteringPointFactory(1f, 1f)
+            val afPoint = factory.createPoint(baseX, baseY, 0.10f)
+            val aePoint = factory.createPoint(meterX, meterY, 0.07f)
+            val action = FocusMeteringAction.Builder(afPoint, FocusMeteringAction.FLAG_AF)
+                .addPoint(aePoint, FocusMeteringAction.FLAG_AE or FocusMeteringAction.FLAG_AWB)
+                .disableAutoCancel()
+                .build()
+            activeCam.cameraControl.startFocusAndMetering(action)
+        }
+
+        // 2. Apply cinematic hardware sensor EV compensation (current-EV-aware so 'Perbesar' never flickers)
+        if (analysis != null) {
+            runCatching {
+                val expState = activeCam.cameraInfo.exposureState
+                if (expState.isExposureCompensationSupported) {
+                    val step = expState.exposureCompensationStep.toFloat().coerceAtLeast(0.05f)
+                    val range = expState.exposureCompensationRange
+                    val lim = currentEvRangeLimit.coerceIn(1.5f, 3.0f)
+                    val maxDrop = lim.coerceAtMost(2.2f)
+                    val maxLift = (lim * 0.72f).coerceAtMost(1.6f)
+                    val currentEv = hardwareTapEvIndex * step
+
+                    val targetEv = if (kotlin.math.abs(currentEv) < 0.08f) {
+                        // Fresh AI lock from baseline 0.0 EV
+                        when {
+                            exposureMood == "SHADOW_LIFT" || analysis.isShadowSubject -> {
+                                val lift = (0.46f - analysis.spotLuma).coerceAtLeast(0.08f) * 2.8f +
+                                    suggestedEv.coerceAtLeast(0f) * 0.55f
+                                lift.coerceIn(0.4f, maxLift)
+                            }
+                            exposureMood == "BRIGHT_CLEAN" -> {
+                                if (analysis.spotHighlightFrac >= 0.22f) -0.4f
+                                else suggestedEv.coerceIn(-0.3f, 0.6f)
+                            }
+                            exposureMood == "HIGHLIGHT_MOODY" || analysis.isWindowOrBacklit -> {
+                                val baseDrop = (analysis.spotLuma - 0.42f).coerceAtLeast(0.08f) * 3.4f +
+                                    analysis.spotHighlightFrac * 1.35f +
+                                    analysis.shadowFrac * 0.45f
+                                val vlmNudge = if (suggestedEv < -0.15f) suggestedEv * 0.45f else -0.25f
+                                (-baseDrop + vlmNudge).coerceIn(-maxDrop, -0.6f)
+                            }
+                            kotlin.math.abs(suggestedEv) >= 0.15f -> {
+                                suggestedEv.coerceIn(-1.6f, 1.2f)
+                            }
+                            analysis.spotHighlightFrac >= 0.16f -> {
+                                val protect = (analysis.spotHighlightFrac * 1.6f + 0.25f).coerceIn(0.3f, 0.9f)
+                                -protect
+                            }
+                            else -> 0f
+                        }
+                    } else {
+                        // Subsequent zoom ('Perbesar' / angle switch) while hardware EV is already active
+                        when {
+                            analysis.spotLuma >= 0.62f || analysis.spotHighlightFrac >= 0.16f -> {
+                                val extraDrop = ((analysis.spotLuma - 0.50f) * 1.6f + analysis.spotHighlightFrac * 0.8f)
+                                    .coerceIn(0.3f, 0.8f)
+                                (currentEv - extraDrop).coerceIn(-maxDrop, -0.4f)
+                            }
+                            analysis.spotLuma <= 0.26f && currentEv < -0.2f -> {
+                                (currentEv + 0.45f).coerceAtMost(0f)
+                            }
+                            else -> currentEv // Already well-exposed: hold steady without flicker
+                        }
+                    }
+
+                    val targetIdx = kotlin.math.round(targetEv / step).toInt()
+                        .coerceIn(range.lower, range.upper)
+                    if (targetIdx != hardwareTapEvIndex) {
+                        hardwareTapEvIndex = targetIdx
+                        val appliedEv = targetIdx * step
+                        tapMeterEvFraction = ((appliedEv / lim) * 0.5f + 0.5f).coerceIn(0f, 1f)
+                        activeCam.cameraControl.setExposureCompensationIndex(targetIdx)
+                    }
+                }
+            }
+        }
+    }
+
     fun triggerSpotFocusAndMetering(
         tapPos: Offset,
         viewW: Float,
@@ -1016,6 +1153,7 @@ fun CameraPreviewView(
         if (viewW <= 1f || viewH <= 1f) return
         val normX = (tapPos.x / viewW).coerceIn(0.02f, 0.98f)
         val normY = (tapPos.y / viewH).coerceIn(0.02f, 0.98f)
+        manualTapOverride = true
         tapMeterLocked = lockFocusAndExposure
 
         // 1. Fire tight hardware Spot AF + AE + AWB directly onto the tapped point
@@ -1536,4 +1674,107 @@ private fun analyzeTapSpotLuminance(bmp: Bitmap, normX: Float, normY: Float): Ta
         frameLuma = (frameSum / fCnt).toFloat().coerceIn(0f, 1f),
         highlightFrac = (highCnt.toFloat() / sCnt.toFloat()).coerceIn(0f, 1f)
     )
+}
+
+
+private data class CinematicAiExposureAnalysis(
+    val meterX: Float,
+    val meterY: Float,
+    val spotLuma: Float,
+    val spotHighlightFrac: Float,
+    val frameLuma: Float,
+    val shadowFrac: Float,
+    val isWindowOrBacklit: Boolean,
+    val isShadowSubject: Boolean
+)
+
+private fun analyzeCinematicAiExposure(
+    bmp: Bitmap,
+    focusX: Float,
+    focusY: Float,
+    suggestedEv: Float
+): CinematicAiExposureAnalysis {
+    val w = bmp.width.coerceAtLeast(1)
+    val h = bmp.height.coerceAtLeast(1)
+
+    // Whole-frame luminance + shadow/highlight distribution
+    val stepX = (w / 14).coerceAtLeast(1)
+    val stepY = (h / 14).coerceAtLeast(1)
+    var frameSum = 0.0
+    var frameCnt = 0
+    var shadowCnt = 0
+    for (y in stepY / 2 until h step stepY) {
+        for (x in stepX / 2 until w step stepX) {
+            val px = bmp.getPixel(x, y)
+            val luma = (0.299 * ((px shr 16) and 0xFF) +
+                0.587 * ((px shr 8) and 0xFF) +
+                0.114 * (px and 0xFF)) / 255.0
+            frameSum += luma
+            if (luma <= 0.25) shadowCnt++
+            frameCnt++
+        }
+    }
+    val fCnt = frameCnt.coerceAtLeast(1)
+    val frameLuma = (frameSum / fCnt).toFloat().coerceIn(0f, 1f)
+    val shadowFrac = (shadowCnt.toFloat() / fCnt.toFloat()).coerceIn(0f, 1f)
+
+    // Probe primary target + zoom center + 4 inner-third zones
+    val probes = listOf(
+        Pair(focusX.coerceIn(0.12f, 0.88f), focusY.coerceIn(0.12f, 0.88f)),
+        Pair(0.50f, 0.50f),
+        Pair(0.36f, 0.38f),
+        Pair(0.64f, 0.38f),
+        Pair(0.36f, 0.62f),
+        Pair(0.64f, 0.62f)
+    )
+    val primaryStats = analyzeTapSpotLuminance(bmp, probes[0].first, probes[0].second)
+    var brightestProbe = probes[0]
+    var brightestStats = primaryStats
+    var bestBrightScore = primaryStats.spotLuma + primaryStats.highlightFrac * 0.6f
+    for (i in 1 until probes.size) {
+        val p = probes[i]
+        val st = analyzeTapSpotLuminance(bmp, p.first, p.second)
+        val sc = st.spotLuma + st.highlightFrac * 0.6f
+        if (sc > bestBrightScore) {
+            bestBrightScore = sc
+            brightestProbe = p
+            brightestStats = st
+        }
+    }
+
+    // High-contrast window/outdoor scene: bright outdoor zone framed by dark room/foreground
+    val isWindowOrBacklit = suggestedEv <= 0.15f &&
+        brightestStats.spotLuma >= 0.56f &&
+        (brightestStats.highlightFrac >= 0.14f ||
+            (brightestStats.spotLuma - frameLuma >= 0.10f) ||
+            (shadowFrac >= 0.22f && brightestStats.spotLuma >= 0.52f))
+
+    // Shadow/indoor subject scene: AI specifically targets a dark subject against brighter surroundings
+    val isShadowSubject = !isWindowOrBacklit &&
+        primaryStats.spotLuma <= 0.34f &&
+        (frameLuma - primaryStats.spotLuma >= 0.08f || suggestedEv >= 0.25f)
+
+    return if (isWindowOrBacklit) {
+        CinematicAiExposureAnalysis(
+            meterX = brightestProbe.first,
+            meterY = brightestProbe.second,
+            spotLuma = brightestStats.spotLuma,
+            spotHighlightFrac = brightestStats.highlightFrac,
+            frameLuma = frameLuma,
+            shadowFrac = shadowFrac,
+            isWindowOrBacklit = true,
+            isShadowSubject = false
+        )
+    } else {
+        CinematicAiExposureAnalysis(
+            meterX = probes[0].first,
+            meterY = probes[0].second,
+            spotLuma = primaryStats.spotLuma,
+            spotHighlightFrac = primaryStats.highlightFrac,
+            frameLuma = frameLuma,
+            shadowFrac = shadowFrac,
+            isWindowOrBacklit = false,
+            isShadowSubject = isShadowSubject
+        )
+    }
 }

@@ -243,7 +243,12 @@ data class AiFramingResult(
     val suggestedLensRole: LensRole? = null,
     val lensReason: String = "",
     val guidelineType: GudoGuidelineType = GudoGuidelineType.CROSS,
-    val gudoSummary: String = ""
+    val gudoSummary: String = "",
+    val suggestedTemp: Float = 0f,
+    val suggestedTint: Float = 0f,
+    val exposureMood: String = "ADAPTIVE",
+    val heroFocusX: Float? = null,
+    val heroFocusY: Float? = null
 ) {
     val activeSubject: AiDetectedSubject
         get() = subjects.getOrElse(selectedSubjectIndex) { subjects.first() }

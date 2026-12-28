@@ -163,4 +163,83 @@ object OfflineVisionSemanticClassifier {
             }
         }
     }
+
+    /**
+     * v8.6.0 Travel, Nature, Water & Architecture Frame-Hunter semantic profile.
+     * Translates fine-grained ImageNet-1000 predictions into photography hero names,
+     * adaptive exposure mood, white-balance temperature, and curated LUT look.
+     */
+    data class ScenicDomainProfile(
+        val heroLabelId: String,
+        val heroLabelEn: String,
+        val category: SceneCategory,
+        val exposureMood: String,
+        val suggestedTemp: Float,
+        val suggestedTint: Float,
+        val preferredLookId: String,
+        val preferredLookName: String
+    )
+
+    fun resolveScenicDomain(predictions: List<Prediction>): ScenicDomainProfile? {
+        if (predictions.isEmpty()) return null
+        val joined = predictions.joinToString(" ") { it.label.lowercase() }
+        return when {
+            listOf("obelisk", "monument", "triumphal", "stupa", "pagoda", "monastery", "palace", "mosque", "church", "temple", "totem", "megalith", "dome", "castle", "fountain", "arch", "pillar", "column", "bell cote", "altar", "stone wall").any { it in joined } ->
+                ScenicDomainProfile(
+                    heroLabelId = "Tugu & Arsitektur",
+                    heroLabelEn = "Monument & Architecture",
+                    category = SceneCategory.TREE_ARCH,
+                    exposureMood = "ADAPTIVE",
+                    suggestedTemp = 0.14f,
+                    suggestedTint = 0.02f,
+                    preferredLookId = "iphone17_rich_contrast",
+                    preferredLookName = "iPhone 17 Contrast"
+                )
+            listOf("bridge", "viaduct", "pier", "dock", "breakwater", "overpass", "streetcar", "alley").any { it in joined } ->
+                ScenicDomainProfile(
+                    heroLabelId = "Jembatan & Garis",
+                    heroLabelEn = "Bridge & Leading Lines",
+                    category = SceneCategory.TREE_ARCH,
+                    exposureMood = "HIGHLIGHT_MOODY",
+                    suggestedTemp = -0.08f,
+                    suggestedTint = 0.0f,
+                    preferredLookId = "iphone17_rich_contrast",
+                    preferredLookName = "iPhone 17 Contrast"
+                )
+            listOf("lakeside", "seashore", "coast", "sandbar", "promontory", "cliff", "coral", "geyser", "waterfall", "boathouse", "canoe", "gondola", "catamaran").any { it in joined } ->
+                ScenicDomainProfile(
+                    heroLabelId = "Danau & Perairan",
+                    heroLabelEn = "Lake & Coastline",
+                    category = SceneCategory.LANDSCAPE,
+                    exposureMood = "HIGHLIGHT_MOODY",
+                    suggestedTemp = -0.14f,
+                    suggestedTint = 0.0f,
+                    preferredLookId = "vivid_cool_400",
+                    preferredLookName = "Vivid Cool 400"
+                )
+            listOf("daisy", "rose", "orchid", "lotus", "sunflower", "tulip", "lily", "hibiscus", "blossom", "flower", "bouquet", "vase", "rapeseed", "yellow lady", "poppy").any { it in joined } ->
+                ScenicDomainProfile(
+                    heroLabelId = "Bunga & Dedaunan",
+                    heroLabelEn = "Flowers & Foliage",
+                    category = SceneCategory.OBJECT,
+                    exposureMood = "BRIGHT_CLEAN",
+                    suggestedTemp = 0.18f,
+                    suggestedTint = 0.04f,
+                    preferredLookId = "sunlit_spill",
+                    preferredLookName = "Sunlit Spill"
+                )
+            listOf("valley", "alp", "volcano", "mountain", "marsh", "swamp", "forest", "jungle", "tree", "park", "garden", "meadow", "hay", "corn", "vineyard").any { it in joined } ->
+                ScenicDomainProfile(
+                    heroLabelId = "Alam & Pepohonan",
+                    heroLabelEn = "Nature & Landscape",
+                    category = SceneCategory.LANDSCAPE,
+                    exposureMood = "ADAPTIVE",
+                    suggestedTemp = 0.12f,
+                    suggestedTint = 0.02f,
+                    preferredLookId = "muted_meadow",
+                    preferredLookName = "Muted Meadow"
+                )
+            else -> null
+        }
+    }
 }

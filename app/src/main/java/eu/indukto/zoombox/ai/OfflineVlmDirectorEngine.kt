@@ -65,7 +65,13 @@ object OfflineVlmDirectorEngine {
         val recommendedZoom: Float? = null,
         val suggestedEv: Float? = null,
         val recommendedLookId: String? = null,
-        val recommendedLookName: String? = null
+        val recommendedLookName: String? = null,
+        val heroName: String? = null,
+        val suggestedTemp: Float? = null,
+        val suggestedTint: Float? = null,
+        val exposureMood: String? = null,
+        val heroFocusX: Float? = null,
+        val heroFocusY: Float? = null
     )
 
     private val downloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -365,19 +371,30 @@ object OfflineVlmDirectorEngine {
 
             val hintClause = if (!subjectHint.isNullOrBlank()) " Subjek: $subjectHint." else ""
             val sensorClause = if (!telemetryHint.isNullOrBlank()) " Sensor: $telemetryHint." else ""
-            // v8.5.8 Full Photography Director Prompt:
-            // Gemma-4-E2B actively decides composition rule, angle placement, zoom, EV lighting,
-            // film LUT look, AND natural coaching tip in 1 compact fast-to-decode line!
+            // v8.6.0 AI Frame Hunter & Full-Control Director Prompt:
+            // Gemma-4-E2B hunts the best frame across architecture (monuments, temples, carvings, bridges),
+            // nature & water (flowers, leaves, lakes, sea, swamp, mountains, sky/sunset), and travel portraits —
+            // combining foreground framing + hero background and controlling AF focus, hardware EV, mood, WB, zoom, & LUT!
             val prompt = if (isIndonesian) {
-                "Kamu sutradara fotografi pro.$hintClause$sensorClause Analisis foto ini lalu balas TEPAT 1 baris format: " +
-                    "RULE=<THIRD_LEFT|THIRD_RIGHT|CENTER|SKY_2_3|UPPER_THIRD|DIAGONAL>|ZOOM=<1.3-3.0>|EV=<-0.7..0.7>|" +
-                    "LOOK=<golden_200|warm_portrait|senja_iphone|muted_meadow|sunlit_spill|moody|vivid_cool_400|street_mono_400|iphone17_neutral_clean|normal>|" +
-                    "TIP=<arahan posisi kamera & cahaya maks 14 kata bahasa Indonesia natural>"
+                "Kamu pemburu bingkai & fotografer wisata/alam/arsitektur pro.$hintClause$sensorClause " +
+                    "Kenali bintang utama (tugu/candi/ukiran/bangunan/jembatan/bunga/daun/danau/laut/rawa/gunung/senja/orang) " +
+                    "& padukan elemen depan (daun/bingkai) dgn latar utama. Balas TEPAT 1 baris: " +
+                    "HERO=<nama objek 1-3 kata>|" +
+                    "RULE=<THIRD_LEFT|THIRD_RIGHT|CENTER|SKY_2_3|LAND_2_3|UPPER_THIRD|DIAGONAL|SYMMETRY|FRAME_IN_FRAME|SILHOUETTE|LOW_ANGLE>|" +
+                    "ZOOM=<1.2-3.2>|EV=<-1.8..1.2>|MOOD=<HIGHLIGHT_MOODY|BRIGHT_CLEAN|SHADOW_LIFT|ADAPTIVE>|" +
+                    "WB=<GOLDEN|WARM|NEUTRAL|COOL|CRISP>|FOCUS=<0.2-0.8,0.2-0.8>|" +
+                    "LOOK=<golden_200|warm_portrait|senja_iphone|muted_meadow|sunlit_spill|moody|vivid_cool_400|street_mono_400|iphone17_neutral_clean|iphone17_warm_gold|iphone17_rich_contrast|normal>|" +
+                    "TIP=<arahan komposisi, fokus & cahaya maks 14 kata>"
             } else {
-                "You are a pro photography director.$hintClause$sensorClause Analyze this photo and reply with EXACTLY 1 line: " +
-                    "RULE=<THIRD_LEFT|THIRD_RIGHT|CENTER|SKY_2_3|UPPER_THIRD|DIAGONAL>|ZOOM=<1.3-3.0>|EV=<-0.7..0.7>|" +
-                    "LOOK=<golden_200|warm_portrait|senja_iphone|muted_meadow|sunlit_spill|moody|vivid_cool_400|street_mono_400|iphone17_neutral_clean|normal>|" +
-                    "TIP=<concise framing & lighting tip max 14 words>"
+                "You are a pro travel, nature & architecture frame hunter.$hintClause$sensorClause " +
+                    "Identify the hero (monument/carving/building/bridge/flower/leaves/lake/sea/swamp/mountain/sunset/person) " +
+                    "& pair foreground framing with hero background. Reply with EXACTLY 1 line: " +
+                    "HERO=<1-3 word hero>|" +
+                    "RULE=<THIRD_LEFT|THIRD_RIGHT|CENTER|SKY_2_3|LAND_2_3|UPPER_THIRD|DIAGONAL|SYMMETRY|FRAME_IN_FRAME|SILHOUETTE|LOW_ANGLE>|" +
+                    "ZOOM=<1.2-3.2>|EV=<-1.8..1.2>|MOOD=<HIGHLIGHT_MOODY|BRIGHT_CLEAN|SHADOW_LIFT|ADAPTIVE>|" +
+                    "WB=<GOLDEN|WARM|NEUTRAL|COOL|CRISP>|FOCUS=<0.2-0.8,0.2-0.8>|" +
+                    "LOOK=<golden_200|warm_portrait|senja_iphone|muted_meadow|sunlit_spill|moody|vivid_cool_400|street_mono_400|iphone17_neutral_clean|iphone17_warm_gold|iphone17_rich_contrast|normal>|" +
+                    "TIP=<framing, focus & light tip max 14 words>"
             }
 
             val rawReply = activeEngine.createConversation().use { conv ->
@@ -425,6 +442,12 @@ object OfflineVlmDirectorEngine {
     )
 
     private fun parseStructuredDirectorReply(cleaned: String): VlmDirectorAdvice {
+        val heroRaw = Regex("""HERO\s*=\s*([^|]+)""", RegexOption.IGNORE_CASE)
+            .find(cleaned)?.groupValues?.getOrNull(1)
+            ?.trim()?.trim('"', ' ')
+            ?.take(36)
+            ?.takeIf { it.length >= 2 && !it.startsWith("<") }
+
         val ruleToken = Regex("""RULE\s*=\s*([A-Z0-9_]+)""", RegexOption.IGNORE_CASE)
             .find(cleaned)?.groupValues?.getOrNull(1)?.uppercase()
         val (rule, tx, ty) = when (ruleToken) {
@@ -432,14 +455,37 @@ object OfflineVlmDirectorEngine {
             "THIRD_RIGHT", "RIGHT_THIRD" -> Triple(CompositionRule.RULE_OF_THIRDS, 0.66f, 0.46f)
             "CENTER", "CENTER_DOMINANT" -> Triple(CompositionRule.CENTER_DOMINANT, 0.50f, 0.50f)
             "SKY_2_3", "HORIZON_LOW_SKY", "LOW_HORIZON" -> Triple(CompositionRule.HORIZON_LOW_SKY, 0.50f, 0.62f)
+            "LAND_2_3", "HORIZON_HIGH_LAND", "HIGH_HORIZON" -> Triple(CompositionRule.HORIZON_HIGH_LAND, 0.50f, 0.38f)
             "UPPER_THIRD", "PORTRAIT_EYE_LINE", "EYE_LINE" -> Triple(CompositionRule.PORTRAIT_EYE_LINE, 0.50f, 0.40f)
             "DIAGONAL", "DIAGONAL_DYNAMIC" -> Triple(CompositionRule.DIAGONAL_DYNAMIC, 0.40f, 0.48f)
+            "SYMMETRY", "SYMMETRY_LEADING", "LEADING" -> Triple(CompositionRule.SYMMETRY_LEADING, 0.50f, 0.48f)
+            "FRAME_IN_FRAME", "NATURAL_FRAME" -> Triple(CompositionRule.NATURAL_FRAME, 0.50f, 0.48f)
+            "SILHOUETTE", "SILHOUETTE_BACKLIGHT" -> Triple(CompositionRule.SILHOUETTE_BACKLIGHT, 0.50f, 0.50f)
+            "LOW_ANGLE", "LOW_ANGLE_HERO" -> Triple(CompositionRule.LOW_ANGLE_HERO, 0.50f, 0.42f)
             else -> Triple(null, null, null)
         }
         val zoomVal = Regex("""ZOOM\s*=\s*([0-9]+(?:\.[0-9]+)?)""", RegexOption.IGNORE_CASE)
-            .find(cleaned)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.coerceIn(1.25f, 3.5f)
+            .find(cleaned)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.coerceIn(1.20f, 3.5f)
         val evVal = Regex("""EV\s*=\s*([+-]?[0-9]+(?:\.[0-9]+)?)""", RegexOption.IGNORE_CASE)
-            .find(cleaned)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.coerceIn(-0.7f, 0.7f)
+            .find(cleaned)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.coerceIn(-2.0f, 1.5f)
+        val moodToken = Regex("""MOOD\s*=\s*([A-Z_]+)""", RegexOption.IGNORE_CASE)
+            .find(cleaned)?.groupValues?.getOrNull(1)?.uppercase()
+            ?.takeIf { it in setOf("HIGHLIGHT_MOODY", "BRIGHT_CLEAN", "SHADOW_LIFT", "ADAPTIVE") }
+        val wbToken = Regex("""WB\s*=\s*([A-Z_]+)""", RegexOption.IGNORE_CASE)
+            .find(cleaned)?.groupValues?.getOrNull(1)?.uppercase()
+        val (wbTemp, wbTint) = when (wbToken) {
+            "GOLDEN" -> 0.52f to 0.08f
+            "WARM" -> 0.28f to 0.04f
+            "COOL" -> -0.28f to -0.02f
+            "CRISP" -> -0.16f to 0.0f
+            "NEUTRAL" -> 0.0f to 0.0f
+            else -> null to null
+        }
+        val focusMatch = Regex("""FOCUS\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*,\s*([0-9]+(?:\.[0-9]+)?)""", RegexOption.IGNORE_CASE)
+            .find(cleaned)
+        val focusX = focusMatch?.groupValues?.getOrNull(1)?.toFloatOrNull()?.coerceIn(0.15f, 0.85f)
+        val focusY = focusMatch?.groupValues?.getOrNull(2)?.toFloatOrNull()?.coerceIn(0.15f, 0.85f)
+
         val lookRaw = Regex("""LOOK\s*=\s*([a-z0-9_]+)""", RegexOption.IGNORE_CASE)
             .find(cleaned)?.groupValues?.getOrNull(1)?.lowercase()
         val lookId = lookRaw?.takeIf { validLooks.containsKey(it) }
@@ -452,7 +498,7 @@ object OfflineVlmDirectorEngine {
         val finalTip = if (!tipExtracted.isNullOrBlank() && tipExtracted.length >= 5) {
             tipExtracted
         } else {
-            cleaned.replace(Regex("""(RULE|ZOOM|EV|LOOK)\s*=\s*[^|\s]+\s*\|?""", RegexOption.IGNORE_CASE), "")
+            cleaned.replace(Regex("""(HERO|RULE|ZOOM|EV|MOOD|WB|FOCUS|LOOK)\s*=\s*[^|]+\|?""", RegexOption.IGNORE_CASE), "")
                 .trim('|', ' ', '"')
                 .take(150)
                 .ifBlank { cleaned.take(150) }
@@ -465,7 +511,13 @@ object OfflineVlmDirectorEngine {
             recommendedZoom = zoomVal,
             suggestedEv = evVal,
             recommendedLookId = lookId,
-            recommendedLookName = lookName
+            recommendedLookName = lookName,
+            heroName = heroRaw,
+            suggestedTemp = wbTemp,
+            suggestedTint = wbTint,
+            exposureMood = moodToken,
+            heroFocusX = focusX,
+            heroFocusY = focusY
         )
     }
 

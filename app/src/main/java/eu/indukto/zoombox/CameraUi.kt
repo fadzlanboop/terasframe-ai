@@ -2308,6 +2308,10 @@ private fun LiveViewfinderPreview(
     activeLut: CubeLut?,
     aiLiveHardwareZoom: Float = 1.0f,
     aiFocusTarget: Pair<Float, Float>? = null,
+    aiAutoMeterActive: Boolean = false,
+    aiAutoMeterNonce: Int = 0,
+    aiSuggestedEv: Float = 0f,
+    aiExposureMood: String = "ADAPTIVE",
     onImageCapture: (ImageCapture) -> Unit,
     onFlingFired: (direction: Int) -> Unit,
     onZoomTick: () -> Unit,
@@ -2473,6 +2477,10 @@ private fun LiveViewfinderPreview(
         useFilteredPreview = routeFiltered,
         aiLiveHardwareZoom = aiLiveHardwareZoom,
         aiFocusTarget = aiFocusTarget,
+        aiAutoMeterActive = aiAutoMeterActive,
+        aiAutoMeterNonce = aiAutoMeterNonce,
+        aiSuggestedEv = aiSuggestedEv,
+        aiExposureMood = aiExposureMood,
         onZoomChanged = { viewModel.setZoom(it) },
         onZoomTick = onZoomTick,
         onZoomOvershoot = onZoomOvershoot,
@@ -2932,7 +2940,11 @@ fun CameraActiveScreen(
                 aiFramingState = aiFramingState.copy(autoFilterMode = persistedAutoFilterMode)
             }
         }
+        var aiAutoMeterNonce by remember { mutableIntStateOf(0) }
+        var aiPreviousTemp by remember { mutableStateOf<Float?>(null) }
+        var aiPreviousTint by remember { mutableStateOf<Float?>(null) }
         val applyAiRecommendation: (AiFramingResult) -> Unit = { cur ->
+            aiAutoMeterNonce++
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
             if (aiFramingState.soundFxEnabled) {
                 aiScope.launch { AiSoundFx.playTing() }
@@ -2962,14 +2974,20 @@ fun CameraActiveScreen(
                     }
                 }
             }
-            if (aiFramingState.autoZoomEnabled && kotlin.math.abs(cur.suggestedEv) >= 0.2f) {
-                runCatching { viewModel.setExposure(cur.suggestedEv.coerceIn(-2.0f, 2.0f)) }
-            }
+            // v8.5.13: Hardware sensor EV compensation is driven directly inside CameraPreviewView
+            // via Zero-Tap Cinematic AI Auto-AF/AE (no software GL exposure double-stacking).
             val autoLookApplied = if (aiFramingState.autoFilterEnabled && cur.recommendedLookId.isNotBlank()) {
                 val prevLook = aiFramingState.previousLookId ?: activeLookId
                 runCatching { viewModel.setLook(cur.recommendedLookId) }
                 cur.recommendedLookId to prevLook
             } else null
+            // v8.6.0 Full-Control AI White Balance (Temperature & Tint) aligned with scene mood
+            if (kotlin.math.abs(cur.suggestedTemp) >= 0.05f || kotlin.math.abs(cur.suggestedTint) >= 0.03f) {
+                if (aiPreviousTemp == null) aiPreviousTemp = viewModel.temperature.value
+                if (aiPreviousTint == null) aiPreviousTint = viewModel.tint.value
+                runCatching { viewModel.setTemperature(cur.suggestedTemp.coerceIn(-0.65f, 0.65f)) }
+                runCatching { viewModel.setTint(cur.suggestedTint.coerceIn(-0.30f, 0.30f)) }
+            }
             val isId = AppLanguage.getCurrent(aiContext) == AppLanguage.INDONESIAN
             val mm = (23f * cur.suggestedZoom + 0.5f).toInt().coerceAtLeast(23)
             aiLockedInSession = true
@@ -3713,13 +3731,23 @@ fun CameraActiveScreen(
                 !showExpSlider && !showTempSlider && !showPresetPicker && selectedPhoto == null,
             evRangeLimit = hardwareProfile.evSliderRangeLimit,
             activeLut = previewLut,
-            aiFocusTarget = if (aiFramingState.stage == AiFlowStage.LOCKED || aiFramingState.stage == AiFlowStage.ALIGN_CAMERA) {
-                aiFramingState.result?.activeAngle?.box?.let { b ->
+            aiFocusTarget = when (aiFramingState.stage) {
+                AiFlowStage.LOCKED -> {
+                    val fx = (aiFramingState.result?.heroFocusX ?: 0.50f).coerceIn(0.15f, 0.85f)
+                    val fy = (aiFramingState.result?.heroFocusY ?: 0.50f).coerceIn(0.15f, 0.85f)
+                    Pair(fx, fy)
+                }
+                AiFlowStage.ALIGN_CAMERA -> aiFramingState.result?.activeAngle?.box?.let { b ->
                     val qx = ((b.centerX.coerceIn(0.08f, 0.92f) * 25f).toInt() / 25f)
                     val qy = ((b.centerY.coerceIn(0.08f, 0.92f) * 25f).toInt() / 25f)
                     Pair(qx, qy)
                 }
-            } else null,
+                else -> null
+            },
+            aiAutoMeterActive = aiFramingState.stage == AiFlowStage.LOCKED,
+            aiAutoMeterNonce = aiAutoMeterNonce,
+            aiSuggestedEv = aiFramingState.result?.suggestedEv ?: 0f,
+            aiExposureMood = aiFramingState.result?.exposureMood ?: "ADAPTIVE",
             onImageCapture = { activeImageCapture = it },
             onCameraReady = { activeCamera = it },
             onFlingFired = { direction ->
@@ -4107,6 +4135,14 @@ fun CameraActiveScreen(
                 if (aiFramingState.autoEvApplied != null) {
                     runCatching { viewModel.setExposure(0f) }
                 }
+                aiPreviousTemp?.let { prevT ->
+                    runCatching { viewModel.setTemperature(prevT) }
+                    aiPreviousTemp = null
+                }
+                aiPreviousTint?.let { prevTi ->
+                    runCatching { viewModel.setTint(prevTi) }
+                    aiPreviousTint = null
+                }
                 // Preserve original 3D world-space anchor (anchorYaw/Pitch/Rotation) so returning
                 // to ALIGN_CAMERA immediately projects the Yellow Tracking Box + '+' guidance arrow
                 // straight toward the newly selected object's real-world direction!
@@ -4174,6 +4210,7 @@ fun CameraActiveScreen(
                 if (!isFrontCamera) {
                     runCatching { viewModel.setZoom(updated.suggestedZoom.coerceIn(1.0f, 8f)) }
                 }
+                aiAutoMeterNonce++
             },
             onUndoZoom = { prevZoom ->
                 if (!isFrontCamera) {
@@ -4243,6 +4280,7 @@ fun CameraActiveScreen(
                 if (!isFrontCamera && targetZoom > 1.02f) {
                     runCatching { viewModel.setZoom(targetZoom.coerceIn(1.0f, 6.0f)) }
                 }
+                aiAutoMeterNonce++
                 OnDeviceMlTasteEngine.recordManualZoomOrEvCorrection(
                     context = aiContext,
                     result = aiFramingState.result,
@@ -4284,6 +4322,7 @@ fun CameraActiveScreen(
                 if (!isFrontCamera) {
                     val nextZoom = (viewModel.digitalZoomRatio.value + 0.5f).coerceIn(1f, 8f)
                     runCatching { viewModel.setZoom(nextZoom) }
+                    aiAutoMeterNonce++
                     OnDeviceMlTasteEngine.recordManualZoomOrEvCorrection(
                         context = aiContext,
                         result = aiFramingState.result,

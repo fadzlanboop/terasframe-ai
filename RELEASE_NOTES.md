@@ -1,3 +1,19 @@
+## v8.6.1 (2026-12-28)
+- **Scenic-Aware Auto-Prediction + On-Demand Gemma-4-E2B (Battery-Smart)**:
+  - Steady-camera background auto-prediction now includes full Scenic/Nature/Architecture domain mapping (`resolveScenicDomain`: monuments, temples/carvings, buildings, bridges, flowers, lakes, sea, swamp, mountains) alongside YOLO11m, DepthAnythingV2, EfficientNet-Lite2, DINOv2, M-LSD, and NIMA.
+  - **Gemma-4-E2B runs strictly on-demand when AI mode is tapped** — keeping battery & thermals cool during normal shooting while delivering full mature Gemma-directed composition, Hero Spot AF, Hardware Sensor EV, Zoom, LUT, and White Balance on AI press.
+
+## v8.6.0 (2026-12-28)
+- **AI Frame Hunter & Full-Control Director (Travel, Nature, Water & Architecture)**:
+  - **All-Models + Gemma-4-E2B Mature Single-Pass**: Waits for all local models (YOLO11m, DepthAnythingV2, EfficientNet-Lite2, DINOv2, M-LSD, NIMA) + Gemma-4-E2B to finish together so the single best, mature recommendation appears cleanly with full composition & foreground-background layering.
+  - **Rich Scenic & Architectural Recognition**: Recognizes monuments/tugu, temples/carvings/ornaments, buildings, bridges, flowers/leaves, lakes, sea/coastline, swamps, mountains, sky/sunset, and travel portraits.
+  - **Full Autonomous Camera Control**: Automatically controls Hero Spot AF (focusing on the main hero behind foreground leaves/frames), Hardware Sensor EV (`HIGHLIGHT_MOODY` / `BRIGHT_CLEAN` / `SHADOW_LIFT` / `ADAPTIVE`), Zoom/Lens, Filter LUT, and White Balance Temperature/Tint (restored cleanly when AI is closed).
+
+## v8.5.13 (2026-12-28)
+- **Zero-Tap Cinematic AI Auto-AF/AE & Hardware Exposure**: When AI locks onto a frame or when `Perbesar` is pressed, TerasFrame automatically analyzes the zoomed frame's highlight/shadow balance, fires tight hardware Spot AF/AE/AWB onto the AI target, and adjusts real hardware sensor EV (`setExposureCompensationIndex`) — turning indoor-to-outdoor window shots into rich, cinematic frame-within-a-frame compositions automatically without manual tapping, while brightening indoor/shadow subjects when targeted.
+- **Manual Override Priority**: Any manual tap-to-focus or EV slider drag immediately takes over and stays locked until AI is dismissed or reset.
+- **Zero Double-EV Stacking**: Removed redundant software GL exposure override on AI lock so hardware sensor EV drives true highlight recovery cleanly.
+
 ## v8.5.12 — Jepretan Anti-Buram Saat Langsung Gerak + Kunci Tombol Jepret Selama Galeri Loading
 
 - **Foto Tetap Jernih Meski Langsung Menggerakkan HP Setelah Kedip (`PreviewSessionManager.kt`, `CameraUi.kt`):**
