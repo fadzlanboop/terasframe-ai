@@ -1912,8 +1912,8 @@ object VisionAdvisorClient {
                         if (isIndonesian) "sudut kamera ${anchorPitch.toInt()}°" else "camera pitch ${anchorPitch.toInt()}°"
                     } else null
                     val lightDesc = when {
-                        lighting.avgLuma < 65f -> if (isIndonesian) "cahaya redup (${lighting.avgLuma.toInt()})" else "low light (${lighting.avgLuma.toInt()})"
-                        lighting.avgLuma > 205f -> if (isIndonesian) "cahaya sangat terang/silau" else "very bright/harsh light"
+                        lighting.meanLuma < 65f -> if (isIndonesian) "cahaya redup (${lighting.meanLuma.toInt()})" else "low light (${lighting.meanLuma.toInt()})"
+                        lighting.meanLuma > 205f -> if (isIndonesian) "cahaya sangat terang/silau" else "very bright/harsh light"
                         lighting.topLuma > lighting.centerLuma + 28f -> if (isIndonesian) "latar langit terang (backlight)" else "bright sky backlight"
                         else -> if (isIndonesian) "cahaya seimbang" else "balanced light"
                     }

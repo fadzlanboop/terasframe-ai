@@ -604,8 +604,8 @@ object OnDeviceMlTasteEngine {
                     )
                 }.getOrNull()
                 val inferredLook = when {
-                    (lightProf?.warmthScore ?: 0f) >= 0.58f -> "senja_i12"
-                    (lightProf?.contrastScore ?: 0f) >= 0.62f -> "classic_film"
+                    (lightProf?.warmGlowRatio ?: 0f) >= 0.22f -> "senja_i12"
+                    (lightProf?.directionalContrast ?: 0f) >= 0.55f -> "classic_film"
                     else -> "normal"
                 }
                 val inferredEv = when {

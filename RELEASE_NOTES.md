@@ -1,4 +1,4 @@
-## v8.4.7 — 36 Pose Pro, Impor Referensi DINOv2 & 5 Sentuhan Kamera Pro (Framed/GudoCam 98%)
+## v8.4.8 — 36 Pose Pro, Impor Referensi DINOv2 & 5 Sentuhan Kamera Pro (Framed/GudoCam 98%)
 - **36 Template Pose Fotografer Pro (`AiPoseGuideOverlay.kt`)**: Diperluas dari 16 menjadi 36 siluet pose vektor across 5 kategori (`STAND`, `SIT`, `SELFIE`, `DUO`, `EDITORIAL`).
 - **Impor Foto Referensi DINOv2 (`OnDeviceMlTasteEngine.kt`, `SettingsScreen.kt`)**: Impor 1–20 foto estetik favorit (Pinterest/IG/galeri) langsung ke memori vektor `DINOv2` lokal untuk Visual RAG.
 - **Kunci Fokus & Eksposur Otomatis ke Kotak AI (`CameraPreviewView.kt`, `CameraUi.kt`)**: Koordinat titik tengah subjek AI langsung menembakkan `FocusMeteringAction` (AF + AE + AWB) otomatis saat bingkai mengunci (tetap menghormati tap-lock manual).
