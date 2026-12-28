@@ -28,13 +28,20 @@ object SemanticSceneMasterEngine {
         context: Context?,
         bitmap: Bitmap,
         skinMask: FloatArray? = null,
-        skinMaskSize: Int = 256
+        skinMaskSize: Int = 256,
+        precomputedZoneMask: SkySceneSegmenter.ZoneMask? = null,
+        allowHeavyDepthAndSaliency: Boolean = true
     ): Bitmap {
         if (context == null || bitmap.isRecycled || bitmap.width < 256 || bitmap.height < 256) return bitmap
 
-        val saliency = runCatching { U2NetSaliencyDetector.extractSaliencyGrid(context, bitmap, 64) }.getOrNull()
-        val depthMap = runCatching { DepthAnythingV2Estimator.estimateDepthMap(context, bitmap) }.getOrNull()
-        val zoneMask = runCatching { SkySceneSegmenter.extractZoneMask(context, bitmap) }.getOrNull()
+        val tStartMs = System.currentTimeMillis()
+        val zoneMask = precomputedZoneMask ?: runCatching { SkySceneSegmenter.extractZoneMask(context, bitmap) }.getOrNull()
+        val saliency = if (allowHeavyDepthAndSaliency && (System.currentTimeMillis() - tStartMs) < 750L) {
+            runCatching { U2NetSaliencyDetector.extractSaliencyGrid(context, bitmap, 64) }.getOrNull()
+        } else null
+        val depthMap = if (allowHeavyDepthAndSaliency && (System.currentTimeMillis() - tStartMs) < 1_100L) {
+            runCatching { DepthAnythingV2Estimator.estimateDepthMap(context, bitmap) }.getOrNull()
+        } else null
 
         if (saliency == null && depthMap == null && zoneMask == null) return bitmap
 

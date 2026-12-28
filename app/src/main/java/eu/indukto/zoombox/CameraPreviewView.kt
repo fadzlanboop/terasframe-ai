@@ -378,8 +378,8 @@ fun CameraPreviewView(
 
     val imageCapture = remember {
         ImageCapture.Builder()
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-            .setJpegQuality(100)
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .setJpegQuality(98)
             .setResolutionSelector(
                 androidx.camera.core.resolutionselector.ResolutionSelector.Builder()
                     .setAspectRatioStrategy(
@@ -389,10 +389,12 @@ fun CameraPreviewView(
                         androidx.camera.core.resolutionselector.ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY
                     )
                     .setAllowedResolutionMode(
-                        androidx.camera.core.resolutionselector.ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE
+                        androidx.camera.core.resolutionselector.ResolutionSelector.PREFER_CAPTURE_RATE_OVER_HIGHER_RESOLUTION
                     )
                     .setResolutionFilter { supportedSizes, _ ->
-                        val maxOptimalPixels = 52_000_000L
+                        // Prefer native quad-bayer 12–16 MP binned output over slow 50 MP unbinned raw-mode
+                        // so Samsung Camera2 HAL never stalls on shot #3 and post-capture stays under 1.5s.
+                        val maxOptimalPixels = 16_500_000L
                         val sortedDesc = supportedSizes.sortedByDescending { it.width.toLong() * it.height.toLong() }
                         val optimal = sortedDesc.filter { it.width.toLong() * it.height.toLong() <= maxOptimalPixels }
                         if (optimal.isNotEmpty()) {

@@ -2600,6 +2600,35 @@ object VisionAdvisorClient {
         else -> box
     }
 
+    private fun mapScreenBoxToUpright(box: AiNormalizedBox, snapDeg: Int): AiNormalizedBox = when (snapDeg) {
+        90 -> AiNormalizedBox(
+            left = box.top,
+            top = 1f - box.right,
+            right = box.bottom,
+            bottom = 1f - box.left
+        ).clamped()
+        -90 -> AiNormalizedBox(
+            left = 1f - box.bottom,
+            top = box.left,
+            right = 1f - box.top,
+            bottom = box.right
+        ).clamped()
+        180 -> AiNormalizedBox(
+            left = 1f - box.right,
+            top = 1f - box.bottom,
+            right = 1f - box.left,
+            bottom = 1f - box.top
+        ).clamped()
+        else -> box.clamped()
+    }
+
+    fun reframeToRuleOfThirdsForOrientation(screenBox: AiNormalizedBox, snapDeg: Int): AiNormalizedBox {
+        if (snapDeg == 0) return reframeToRuleOfThirds(screenBox)
+        val upright = mapScreenBoxToUpright(screenBox, snapDeg)
+        val reframedUpright = reframeToRuleOfThirds(upright)
+        return mapUprightBoxToScreen(reframedUpright, snapDeg)
+    }
+
     /**
      * v6.7.3 Single-Best-Frame Selector (Gudocam-style clean single target):
      * All 19 offline models + SmolVLM2 + Online REST still evaluate every candidate internally,
@@ -2800,166 +2829,178 @@ object VisionAdvisorClient {
         context: Context? = null,
         directorPreset: AiDirectorPreset = AiDirectorPreset.AUTO
     ): AiFramingResult = withContext(Dispatchers.Default) {
-        val safeBox = drawnBox.clamped()
-        val base = buildYourFrameResult(
-            bitmap = bitmap,
-            drawnBox = safeBox,
-            currentZoom = currentZoom,
-            anchorYaw = anchorYaw,
-            anchorPitch = anchorPitch,
-            orientationSnapDeg = orientationSnapDeg,
-            isIndonesian = isIndonesian
-        )
+        val uprightBox = mapScreenBoxToUpright(drawnBox.clamped(), orientationSnapDeg)
         if (bitmap == null || bitmap.isRecycled || bitmap.width < 32 || bitmap.height < 32) {
-            return@withContext base
-        }
-        // v8.5.3 AI-Autonomous Composition on Manual Selection:
-        // The user's drawn box tells AI WHICH subject to focus on, while AI freely chooses
-        // the highest-scoring composition rule (Rule of Thirds, Golden Ratio, Diagonal, Center, etc.),
-        // optimal zoom, aesthetic framing offset, film look, and Gemma-4-E2B coaching!
-        val lighting = runCatching { analyzeLightingAndGaps(bitmap) }.getOrNull()
-            ?: return@withContext base
-        val geometry = runCatching { analyzeSceneGeometry(bitmap) }.getOrNull()
-            ?: SceneGeometryProfile()
-
-        // v8.5.4 Reuse fresh background predictive YOLO detections when camera stayed steady!
-        val cachedPred = predictiveCache
-        val cachedDets = if (cachedPred != null &&
-            System.currentTimeMillis() - cachedPred.timestampMs <= 4_500L &&
-            cachedPred.orientationSnapDeg == orientationSnapDeg &&
-            kotlin.math.abs(cachedPred.yaw - anchorYaw) <= 7.5f &&
-            kotlin.math.abs(cachedPred.pitch - anchorPitch) <= 7.5f &&
-            cachedPred.mlDetections.isNotEmpty()
-        ) cachedPred.mlDetections else null
-
-        // Identify the actual object inside the user's drawn box via YOLO11m if present
-        val localDets = cachedDets ?: runCatching {
-            detectLocalSubjectsHybrid(
+            val baseUpright = buildYourFrameResult(
                 bitmap = bitmap,
-                context = context,
-                isIndonesian = isIndonesian,
-                focusX = safeBox.centerX,
-                focusY = safeBox.centerY,
-                currentYaw = anchorYaw,
-                currentPitch = anchorPitch,
-                runNeuralSaliency = false
+                drawnBox = uprightBox,
+                currentZoom = currentZoom,
+                anchorYaw = anchorYaw,
+                anchorPitch = anchorPitch,
+                orientationSnapDeg = orientationSnapDeg,
+                isIndonesian = isIndonesian
             )
-        }.getOrDefault(emptyList())
-        val matchedDet = localDets.maxByOrNull { det ->
-            val ix0 = maxOf(det.box.left, safeBox.left)
-            val iy0 = maxOf(det.box.top, safeBox.top)
-            val ix1 = minOf(det.box.right, safeBox.right)
-            val iy1 = minOf(det.box.bottom, safeBox.bottom)
-            val inter = (ix1 - ix0).coerceAtLeast(0f) * (iy1 - iy0).coerceAtLeast(0f)
-            val union = (det.box.width * det.box.height + safeBox.width * safeBox.height - inter).coerceAtLeast(1e-4f)
-            inter / union
-        }?.takeIf { det ->
-            val dx = kotlin.math.abs(det.box.centerX - safeBox.centerX)
-            val dy = kotlin.math.abs(det.box.centerY - safeBox.centerY)
-            dx <= maxOf(safeBox.width, 0.25f) && dy <= maxOf(safeBox.height, 0.25f)
+            return@withContext mapResultToScreenCoords(baseUpright, orientationSnapDeg)
         }
+        // v8.7.4 Full 360° Landscape-aware Manual Box Hybrid:
+        // Rotate snapshot upright and map drawnBox into upright coords so YOLO11m, NIMA,
+        // Rule-of-Thirds, and Gemma-4-E2B all operate on upright landscape images, then map back.
+        val uprightBitmap = rotateBitmapUpright(bitmap, orientationSnapDeg)
+        try {
+            val baseUpright = buildYourFrameResult(
+                bitmap = uprightBitmap,
+                drawnBox = uprightBox,
+                currentZoom = currentZoom,
+                anchorYaw = anchorYaw,
+                anchorPitch = anchorPitch,
+                orientationSnapDeg = orientationSnapDeg,
+                isIndonesian = isIndonesian
+            )
+            val lighting = runCatching { analyzeLightingAndGaps(uprightBitmap) }.getOrNull()
+                ?: return@withContext mapResultToScreenCoords(baseUpright, orientationSnapDeg)
+            val geometry = runCatching { analyzeSceneGeometry(uprightBitmap) }.getOrNull()
+                ?: SceneGeometryProfile()
 
-        val resolvedLabel = matchedDet?.label?.takeIf { it.isNotBlank() && it !in setOf("Object", "Objek") }
-            ?: if (isIndonesian) "Subjek Pilihan" else "Selected Subject"
-        val isPersonSub = matchedDet?.isPerson == true
-        val anchorDet = LocalMlDetection(
-            label = resolvedLabel,
-            box = safeBox,
-            confidence = matchedDet?.confidence ?: 0.96f,
-            isPerson = isPersonSub
-        )
-        val sceneCat = when {
-            isPersonSub -> SceneCategory.PORTRAIT
-            geometry.isArchitecturalOrVertical -> SceneCategory.TREE_ARCH
-            else -> SceneCategory.OBJECT
-        }
+            // Reuse fresh background predictive YOLO detections (already in upright space!)
+            val cachedPred = predictiveCache
+            val cachedDets = if (cachedPred != null &&
+                System.currentTimeMillis() - cachedPred.timestampMs <= 4_500L &&
+                cachedPred.orientationSnapDeg == orientationSnapDeg &&
+                kotlin.math.abs(cachedPred.yaw - anchorYaw) <= 7.5f &&
+                kotlin.math.abs(cachedPred.pitch - anchorPitch) <= 7.5f &&
+                cachedPred.mlDetections.isNotEmpty()
+            ) cachedPred.mlDetections else null
 
-        // Launch optional non-blocking Gemma-4-E2B coaching in parallel with NIMA framing optimization
-        val vlmDeferred = kotlinx.coroutines.CompletableDeferred<OfflineVlmDirectorEngine.VlmDirectorAdvice?>()
-        if (context != null && OfflineVlmDirectorEngine.isModelReady(context)) {
-            val hPos = when {
-                safeBox.centerX < 0.38f -> if (isIndonesian) "kiri" else "left"
-                safeBox.centerX > 0.62f -> if (isIndonesian) "kanan" else "right"
-                else -> if (isIndonesian) "tengah" else "center"
+            val localDets = cachedDets ?: runCatching {
+                detectLocalSubjectsHybrid(
+                    bitmap = uprightBitmap,
+                    context = context,
+                    isIndonesian = isIndonesian,
+                    focusX = uprightBox.centerX,
+                    focusY = uprightBox.centerY,
+                    currentYaw = anchorYaw,
+                    currentPitch = anchorPitch,
+                    runNeuralSaliency = false
+                )
+            }.getOrDefault(emptyList())
+            val matchedDet = localDets.maxByOrNull { det ->
+                val ix0 = maxOf(det.box.left, uprightBox.left)
+                val iy0 = maxOf(det.box.top, uprightBox.top)
+                val ix1 = minOf(det.box.right, uprightBox.right)
+                val iy1 = minOf(det.box.bottom, uprightBox.bottom)
+                val inter = (ix1 - ix0).coerceAtLeast(0f) * (iy1 - iy0).coerceAtLeast(0f)
+                val union = (det.box.width * det.box.height + uprightBox.width * uprightBox.height - inter).coerceAtLeast(1e-4f)
+                inter / union
+            }?.takeIf { det ->
+                val dx = kotlin.math.abs(det.box.centerX - uprightBox.centerX)
+                val dy = kotlin.math.abs(det.box.centerY - uprightBox.centerY)
+                dx <= maxOf(uprightBox.width, 0.25f) && dy <= maxOf(uprightBox.height, 0.25f)
             }
-            val lightTxt = when {
-                lighting.meanLuma < 65f -> if (isIndonesian) "cahaya redup" else "low light"
-                lighting.meanLuma > 205f -> if (isIndonesian) "cahaya sangat terang" else "bright light"
-                else -> if (isIndonesian) "cahaya seimbang" else "balanced light"
+
+            val resolvedLabel = matchedDet?.label?.takeIf { it.isNotBlank() && it !in setOf("Object", "Objek") }
+                ?: if (isIndonesian) "Subjek Pilihan" else "Selected Subject"
+            val isPersonSub = matchedDet?.isPerson == true
+            val anchorDet = LocalMlDetection(
+                label = resolvedLabel,
+                box = uprightBox,
+                confidence = matchedDet?.confidence ?: 0.96f,
+                isPerson = isPersonSub
+            )
+            val sceneCat = when {
+                isPersonSub -> SceneCategory.PORTRAIT
+                geometry.isArchitecturalOrVertical -> SceneCategory.TREE_ARCH
+                else -> SceneCategory.OBJECT
             }
-            val telemetry = if (isIndonesian) {
-                "Subjek pilihan user: $resolvedLabel di sisi $hPos; $lightTxt; pilih angle & komposisi terbaik secara bebas"
-            } else {
-                "User-selected subject: $resolvedLabel on $hPos; $lightTxt; freely recommend best angle & composition"
-            }
-            val safeCopy = runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
-            if (safeCopy != null) {
-                detachedVlmExecutor.execute {
-                    val res = try {
-                        OfflineVlmDirectorEngine.describeAndDirectOffline(
-                            context = context,
-                            bitmap = safeCopy,
-                            isIndonesian = isIndonesian,
-                            subjectHint = resolvedLabel,
-                            telemetryHint = telemetry
-                        )
-                    } catch (_: Throwable) {
-                        null
-                    } finally {
-                        runCatching { if (!safeCopy.isRecycled) safeCopy.recycle() }
+
+            val vlmDeferred = kotlinx.coroutines.CompletableDeferred<OfflineVlmDirectorEngine.VlmDirectorAdvice?>()
+            if (context != null && OfflineVlmDirectorEngine.isModelReady(context)) {
+                val hPos = when {
+                    uprightBox.centerX < 0.38f -> if (isIndonesian) "kiri" else "left"
+                    uprightBox.centerX > 0.62f -> if (isIndonesian) "kanan" else "right"
+                    else -> if (isIndonesian) "tengah" else "center"
+                }
+                val lightTxt = when {
+                    lighting.meanLuma < 65f -> if (isIndonesian) "cahaya redup" else "low light"
+                    lighting.meanLuma > 205f -> if (isIndonesian) "cahaya sangat terang" else "bright light"
+                    else -> if (isIndonesian) "cahaya seimbang" else "balanced light"
+                }
+                val telemetry = if (isIndonesian) {
+                    "Subjek pilihan user: $resolvedLabel di sisi $hPos; $lightTxt; pilih angle & komposisi terbaik secara bebas"
+                } else {
+                    "User-selected subject: $resolvedLabel on $hPos; $lightTxt; freely recommend best angle & composition"
+                }
+                val safeCopy = runCatching { uprightBitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+                if (safeCopy != null) {
+                    detachedVlmExecutor.execute {
+                        val res = try {
+                            OfflineVlmDirectorEngine.describeAndDirectOffline(
+                                context = context,
+                                bitmap = safeCopy,
+                                isIndonesian = isIndonesian,
+                                subjectHint = resolvedLabel,
+                                telemetryHint = telemetry
+                            )
+                        } catch (_: Throwable) {
+                            null
+                        } finally {
+                            runCatching { if (!safeCopy.isRecycled) safeCopy.recycle() }
+                        }
+                        vlmDeferred.complete(res)
                     }
-                    vlmDeferred.complete(res)
+                } else {
+                    vlmDeferred.complete(null)
                 }
             } else {
                 vlmDeferred.complete(null)
             }
-        } else {
-            vlmDeferred.complete(null)
-        }
 
-        val proMulti = buildMultiObjectProResult(
-            bitmap = bitmap,
-            subjectNames = listOf(resolvedLabel),
-            sceneCategory = sceneCat,
-            currentZoom = currentZoom,
-            anchorYaw = anchorYaw,
-            anchorPitch = anchorPitch,
-            isIndonesian = isIndonesian,
-            lighting = lighting,
-            hasNaturalFrameCue = lighting.hasNaturalFrameGap || geometry.isArchitecturalOrVertical,
-            sourceMode = "AI",
-            mlDetections = listOf(anchorDet),
-            geometry = geometry
-        )
-
-        // Let FramedCandidateCropEngine (NIMA Aesthetic + Technical) freely pick the optimal angle,
-        // composition rule (Thirds / Golden / Diagonal / Center), and zoom around the chosen subject!
-        val nimaOptimized = FramedCandidateCropEngine.optimizeOfflineFraming(
-            context = context,
-            bitmap = bitmap,
-            result = proMulti,
-            isOutdoorOrSkyStrong = lighting.topLuma > lighting.centerLuma + 22f,
-            safeZoomCeiling = predictSafeCrispZoomCeiling(lighting),
-            isIndonesian = isIndonesian
-        )
-        val bestFrame = selectSingleBestFrame(nimaOptimized, isIndonesian, AiEmphasisMode.AUTO, context)
-        val vlmAdvice = withTimeoutOrNull(6_500L) { vlmDeferred.await() }
-        val withVlm = if (vlmAdvice != null) {
-            applyVlmDirectorAdvice(
-                base = bestFrame,
-                advice = vlmAdvice,
-                safeZoomCeiling = predictSafeCrispZoomCeiling(lighting),
+            val proMulti = buildMultiObjectProResult(
+                bitmap = uprightBitmap,
+                subjectNames = listOf(resolvedLabel),
+                sceneCategory = sceneCat,
+                currentZoom = currentZoom,
+                anchorYaw = anchorYaw,
+                anchorPitch = anchorPitch,
                 isIndonesian = isIndonesian,
-                preserveBoxPosition = false
+                lighting = lighting,
+                hasNaturalFrameCue = lighting.hasNaturalFrameGap || geometry.isArchitecturalOrVertical,
+                sourceMode = "AI",
+                mlDetections = listOf(anchorDet),
+                geometry = geometry
             )
-        } else {
-            bestFrame
+
+            val nimaOptimized = FramedCandidateCropEngine.optimizeOfflineFraming(
+                context = context,
+                bitmap = uprightBitmap,
+                result = proMulti,
+                isOutdoorOrSkyStrong = lighting.topLuma > lighting.centerLuma + 22f,
+                safeZoomCeiling = predictSafeCrispZoomCeiling(lighting),
+                isIndonesian = isIndonesian
+            )
+            val bestFrame = selectSingleBestFrame(nimaOptimized, isIndonesian, AiEmphasisMode.AUTO, context)
+            val vlmAdvice = withTimeoutOrNull(6_500L) { vlmDeferred.await() }
+            val withVlm = if (vlmAdvice != null) {
+                applyVlmDirectorAdvice(
+                    base = bestFrame,
+                    advice = vlmAdvice,
+                    safeZoomCeiling = predictSafeCrispZoomCeiling(lighting),
+                    isIndonesian = isIndonesian,
+                    preserveBoxPosition = false
+                )
+            } else {
+                bestFrame
+            }
+            val finalUpright = OnDeviceMlTasteEngine.applyLearnedAdjustments(
+                context = context,
+                result = withVlm,
+                sceneEmbedding = DINOv2SemanticEngine.getRecentSceneEmbedding()
+            )
+            mapResultToScreenCoords(finalUpright, orientationSnapDeg)
+        } finally {
+            if (uprightBitmap !== bitmap && !uprightBitmap.isRecycled) {
+                runCatching { uprightBitmap.recycle() }
+            }
         }
-        OnDeviceMlTasteEngine.applyLearnedAdjustments(
-            context = context,
-            result = withVlm,
-            sceneEmbedding = DINOv2SemanticEngine.getRecentSceneEmbedding()
-        )
     }
 
     private fun resolveGudoGuideline(result: AiFramingResult): GudoGuidelineType {
@@ -3064,8 +3105,11 @@ object VisionAdvisorClient {
                 }
             )
         }
+        val (fx, fy) = mapUprightPointToScreen(result.heroFocusX, result.heroFocusY, snapDeg)
         return result.copy(
             subjects = mappedSubjects,
+            heroFocusX = fx,
+            heroFocusY = fy,
             orientationSnapDeg = snapDeg
         )
     }

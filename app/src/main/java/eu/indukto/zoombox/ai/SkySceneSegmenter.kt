@@ -45,6 +45,15 @@ object SkySceneSegmenter {
 
     @Volatile private var interpreter: Interpreter? = null
     @Volatile private var disabled = false
+    private var cachedInBuf: ByteBuffer? = null
+    private var cachedOutBuf: ByteBuffer? = null
+    private var cachedRowPx: IntArray? = null
+    private var cachedRaw: ByteArray? = null
+
+    data class ZoneAnalysis(
+        val zoneMask: ZoneMask,
+        val segmentation: SceneSegmentation
+    )
 
     fun isModelBundled(context: Context): Boolean = runCatching {
         context.assets.openFd(MODEL_ASSET).close()
@@ -75,20 +84,32 @@ object SkySceneSegmenter {
         }
     }
 
+    data class ZoneMask(
+        val width: Int,
+        val height: Int,
+        val classIds: ByteArray
+    )
+
     /**
-     * Runs FFNet-40S semantic segmentation on [bitmap] and returns pixel ratios for sky,
-     * vegetation, architecture/buildings, and people.
+     * v8.7.4 Single-pass FFNet-40S inference returning BOTH [ZoneMask] and [SceneSegmentation]
+     * while reusing pre-allocated native ByteBuffers (zero 6.3 MB DirectByteBuffer churn per shot).
      */
     @Synchronized
-    fun analyzeScene(context: Context?, bitmap: Bitmap): SceneSegmentation? {
+    fun analyzeAndExtractZoneMask(context: Context?, bitmap: Bitmap): ZoneAnalysis? {
         if (context == null || bitmap.isRecycled || bitmap.width < 64 || bitmap.height < 64) return null
         val t0 = System.nanoTime()
         val interp = ensureInitialized(context) ?: return null
         val scaled = runCatching { Bitmap.createScaledBitmap(bitmap, IN_W, IN_H, true) }.getOrNull()
             ?: return null
         return try {
-            val inBuf = ByteBuffer.allocateDirect(1 * IN_H * IN_W * 3).order(ByteOrder.nativeOrder())
-            val rowPx = IntArray(IN_W)
+            val inBuf = cachedInBuf ?: ByteBuffer.allocateDirect(1 * IN_H * IN_W * 3)
+                .order(ByteOrder.nativeOrder()).also { cachedInBuf = it }
+            val outBuf = cachedOutBuf ?: ByteBuffer.allocateDirect(1 * OUT_H * OUT_W * NUM_CLASSES)
+                .order(ByteOrder.nativeOrder()).also { cachedOutBuf = it }
+            val rowPx = cachedRowPx ?: IntArray(IN_W).also { cachedRowPx = it }
+            val raw = cachedRaw ?: ByteArray(OUT_H * OUT_W * NUM_CLASSES).also { cachedRaw = it }
+
+            inBuf.clear()
             for (y in 0 until IN_H) {
                 scaled.getPixels(rowPx, 0, IN_W, 0, y, IN_W, 1)
                 for (x in 0 until IN_W) {
@@ -99,13 +120,15 @@ object SkySceneSegmenter {
                 }
             }
             inBuf.rewind()
-            val outBuf = ByteBuffer.allocateDirect(1 * OUT_H * OUT_W * NUM_CLASSES).order(ByteOrder.nativeOrder())
+            outBuf.clear()
             interp.run(inBuf, outBuf)
             outBuf.rewind()
-
-            val raw = ByteArray(OUT_H * OUT_W * NUM_CLASSES)
             outBuf.get(raw)
 
+            val mw = OUT_W / 2
+            val mh = OUT_H / 2
+            val clsIds = ByteArray(mw * mh)
+            var outIdx = 0
             var skyAll = 0
             var skyTop = 0
             var vegAll = 0
@@ -115,12 +138,11 @@ object SkySceneSegmenter {
             var totalCount = 0
             val halfH = OUT_H / 2
 
-            // Sample every 2nd cell (64x128 = 8192 cells) for fast argmax
             var y = 0
-            while (y < OUT_H) {
+            while (y < OUT_H && outIdx < clsIds.size) {
                 val isTop = y < halfH
                 var x = 0
-                while (x < OUT_W) {
+                while (x < OUT_W && outIdx < clsIds.size) {
                     val base = (y * OUT_W + x) * NUM_CLASSES
                     var bestCls = 0
                     var bestVal = -1
@@ -131,6 +153,7 @@ object SkySceneSegmenter {
                             bestCls = c
                         }
                     }
+                    clsIds[outIdx++] = bestCls.toByte()
                     totalCount++
                     if (isTop) topCount++
                     when (bestCls) {
@@ -157,13 +180,16 @@ object SkySceneSegmenter {
             val isOutdoor = skyTopHalfRatio >= 0.04f || skyRatio >= 0.05f || (vegRatio >= 0.22f && skyRatio >= 0.02f)
 
             AiTelemetryTracker.record("FFNet-40S-Sky", (System.nanoTime() - t0) / 1_000_000f)
-            SceneSegmentation(
-                skyRatio = skyRatio,
-                skyTopHalfRatio = skyTopHalfRatio,
-                vegetationRatio = vegRatio,
-                architectureRatio = archRatio,
-                personRatio = personRatio,
-                isOutdoorScene = isOutdoor
+            ZoneAnalysis(
+                zoneMask = ZoneMask(mw, mh, clsIds),
+                segmentation = SceneSegmentation(
+                    skyRatio = skyRatio,
+                    skyTopHalfRatio = skyTopHalfRatio,
+                    vegetationRatio = vegRatio,
+                    architectureRatio = archRatio,
+                    personRatio = personRatio,
+                    isOutdoorScene = isOutdoor
+                )
             )
         } catch (_: Throwable) {
             null
@@ -172,68 +198,21 @@ object SkySceneSegmenter {
         }
     }
 
-    data class ZoneMask(
-        val width: Int,
-        val height: Int,
-        val classIds: ByteArray
-    )
+    /**
+     * Runs FFNet-40S semantic segmentation on [bitmap] and returns pixel ratios for sky,
+     * vegetation, architecture/buildings, and people.
+     */
+    @Synchronized
+    fun analyzeScene(context: Context?, bitmap: Bitmap): SceneSegmentation? {
+        return analyzeAndExtractZoneMask(context, bitmap)?.segmentation
+    }
 
     /**
-     * v8.7.0 Extracts a compact 64x128 Cityscapes class mask using FFNet-40S
+     * Extracts a compact 64x128 Cityscapes class mask using FFNet-40S
      * for post-capture Smart Zone Grading (sky, vegetation, architecture; skin protected).
      */
     @Synchronized
     fun extractZoneMask(context: Context?, bitmap: Bitmap): ZoneMask? {
-        if (context == null || bitmap.isRecycled) return null
-        val interp = ensureInitialized(context) ?: return null
-        val scaled = runCatching { Bitmap.createScaledBitmap(bitmap, IN_W, IN_H, true) }.getOrNull()
-            ?: return null
-        return try {
-            val inBuf = ByteBuffer.allocateDirect(1 * IN_H * IN_W * 3).order(ByteOrder.nativeOrder())
-            val rowPx = IntArray(IN_W)
-            for (y in 0 until IN_H) {
-                scaled.getPixels(rowPx, 0, IN_W, 0, y, IN_W, 1)
-                for (x in 0 until IN_W) {
-                    val c = rowPx[x]
-                    inBuf.put(((c ushr 16) and 0xFF).toByte())
-                    inBuf.put(((c ushr 8) and 0xFF).toByte())
-                    inBuf.put((c and 0xFF).toByte())
-                }
-            }
-            inBuf.rewind()
-            val outBuf = ByteBuffer.allocateDirect(1 * OUT_H * OUT_W * NUM_CLASSES).order(ByteOrder.nativeOrder())
-            interp.run(inBuf, outBuf)
-            outBuf.rewind()
-            val raw = ByteArray(OUT_H * OUT_W * NUM_CLASSES)
-            outBuf.get(raw)
-            val mw = OUT_W / 2
-            val mh = OUT_H / 2
-            val clsIds = ByteArray(mw * mh)
-            var outIdx = 0
-            var y = 0
-            while (y < OUT_H && outIdx < clsIds.size) {
-                var x = 0
-                while (x < OUT_W && outIdx < clsIds.size) {
-                    val base = (y * OUT_W + x) * NUM_CLASSES
-                    var bestCls = 0
-                    var bestVal = -1
-                    for (c in 0 until NUM_CLASSES) {
-                        val v = raw[base + c].toInt() and 0xFF
-                        if (v > bestVal) {
-                            bestVal = v
-                            bestCls = c
-                        }
-                    }
-                    clsIds[outIdx++] = bestCls.toByte()
-                    x += 2
-                }
-                y += 2
-            }
-            ZoneMask(mw, mh, clsIds)
-        } catch (_: Throwable) {
-            null
-        } finally {
-            if (scaled !== bitmap && !scaled.isRecycled) scaled.recycle()
-        }
+        return analyzeAndExtractZoneMask(context, bitmap)?.zoneMask
     }
 }

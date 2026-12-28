@@ -3127,7 +3127,7 @@ fun CameraActiveScreen(
                                     val newLabel = ang.label.replace(Regex("""\b\d{2,3}\s*mm\b""", RegexOption.IGNORE_CASE), "${mm}mm")
                                     ang.copy(box = finalBox, zoom = newZ, label = newLabel)
                                 }
-                                val rotTapBox = VisionAdvisorClient.reframeToRuleOfThirds(finalBox)
+                                val rotTapBox = VisionAdvisorClient.reframeToRuleOfThirdsForOrientation(finalBox, snapOrient)
                                 val rotTapAngles = updatedAngles.map { it.copy(box = rotTapBox) }
                                 val updatedSub = curSub.copy(box = rotTapBox, angles = rotTapAngles)
                                 framing.copy(
@@ -4975,8 +4975,17 @@ fun CameraActiveScreen(
         // Front screen flash: full white screen, a short AE settle, capture,
         // then hold the light while the sensor reads out. The rear camera and
         // front Off use the normal viewfinder burst only.
+        // v8.7.4 Safety watchdog: if Samsung CameraX ever delays/drops onImageSaved on shot #3,
+        // automatically release captureInFlight after 6s so the shutter can never freeze.
+        LaunchedEffect(captureInFlight) {
+            if (captureInFlight) {
+                kotlinx.coroutines.delay(6_000L)
+                viewModel.endCapture()
+            }
+        }
+
         val requestCapture: () -> Unit = capture@{
-            if (screenFlashActive || isCapturing || captureInFlight) return@capture
+            if (screenFlashActive || captureInFlight) return@capture
             val useScreenFlash = ScreenFlashPolicy.shouldUse(
                 isFrontCamera = isFrontCamera,
                 flashMode = flashMode,
@@ -5319,7 +5328,27 @@ fun CameraActiveScreen(
                             .clickable {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 val nextStage = if (yourFrameActive) AiFlowStage.IDLE else AiFlowStage.DRAW_YOUR_FRAME
-                                aiFramingState = aiFramingState.copy(stage = nextStage, showPoseStrip = false)
+                                subjectTracker.reset()
+                                if (!isFrontCamera && currentHwZoomRef.floatValue > 1.01f) {
+                                    isZoomingOutAfterAi = true
+                                    runCatching { viewModel.setZoom(1.0f) }
+                                }
+                                if (aiFramingState.autoEvApplied != null) {
+                                    runCatching { viewModel.setExposure(0f) }
+                                }
+                                aiFramingState = aiFramingState.copy(
+                                    stage = nextStage,
+                                    showPoseStrip = false,
+                                    showBoxOverlay = false,
+                                    result = null,
+                                    tappedPoint = null,
+                                    trackedCenterX = null,
+                                    trackedCenterY = null,
+                                    trackedWidth = null,
+                                    trackedHeight = null,
+                                    autoShutterProgress = 0f,
+                                    autoEvApplied = null
+                                )
                             }
                             .testTag("your_frame_quick_button"),
                         contentAlignment = Alignment.Center
@@ -5349,7 +5378,27 @@ fun CameraActiveScreen(
                         .clickable {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             val nextStage = if (pickActive) AiFlowStage.IDLE else AiFlowStage.PICK_SUBJECT
-                            aiFramingState = aiFramingState.copy(stage = nextStage, showPoseStrip = false)
+                            subjectTracker.reset()
+                            if (!isFrontCamera && currentHwZoomRef.floatValue > 1.01f) {
+                                isZoomingOutAfterAi = true
+                                runCatching { viewModel.setZoom(1.0f) }
+                            }
+                            if (aiFramingState.autoEvApplied != null) {
+                                runCatching { viewModel.setExposure(0f) }
+                            }
+                            aiFramingState = aiFramingState.copy(
+                                stage = nextStage,
+                                showPoseStrip = false,
+                                showBoxOverlay = false,
+                                result = null,
+                                tappedPoint = null,
+                                trackedCenterX = null,
+                                trackedCenterY = null,
+                                trackedWidth = null,
+                                trackedHeight = null,
+                                autoShutterProgress = 0f,
+                                autoEvApplied = null
+                            )
                         }
                         .testTag("pick_subject_quick_button"),
                     contentAlignment = Alignment.Center
@@ -5391,8 +5440,18 @@ fun CameraActiveScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     if (capturedPhotos.isNotEmpty()) {
+                        val latestPhoto = capturedPhotos.first()
+                        val latestThumbReq = remember(latestPhoto.absolutePath, latestPhoto.lastModified()) {
+                            coil.request.ImageRequest.Builder(context)
+                                .data(latestPhoto)
+                                .size(180)
+                                .precision(coil.size.Precision.INEXACT)
+                                .bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
+                                .crossfade(false)
+                                .build()
+                        }
                         Image(
-                            painter = rememberAsyncImagePainter(model = capturedPhotos.first()),
+                            painter = rememberAsyncImagePainter(model = latestThumbReq),
                             contentDescription = stringResource(R.string.last_photo_label),
                             contentScale = ContentScale.Crop,
                             modifier = Modifier
@@ -5437,9 +5496,9 @@ fun CameraActiveScreen(
                         .background(Color.Black, CircleShape)
                         .border(if (isAiLockedShutter) 4.dp else 3.5.dp, shutterRingColor, CircleShape)
                         .padding(5.dp)
-                        .graphicsLayer { alpha = if (isProcessingPhoto) 0.45f else 1f }
+                        .graphicsLayer { alpha = if (captureInFlight) 0.45f else 1f }
                         .testTag("shutter_button")
-                        .clickable(enabled = !isProcessingPhoto && timerCountdown < 0 && !screenFlashActive) {
+                        .clickable(enabled = !captureInFlight && timerCountdown < 0 && !screenFlashActive) {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             if (selfTimerMode == 0) {
                                 if (eu.indukto.zoombox.ai.FacePosePrecisionEngine.isRecentBlinkActive()) {

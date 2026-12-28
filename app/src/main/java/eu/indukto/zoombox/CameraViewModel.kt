@@ -1951,7 +1951,8 @@ class CameraViewModel @JvmOverloads constructor(
                         captureFocalLength = captureFocalLength,
                         captureLensNativeFocalMm = captureLensNativeFocalMm,
                         hardwareZoomApplied = hardwareZoomApplied,
-                        appliedHardwareZoomRatio = appliedHardwareZoomRatio
+                        appliedHardwareZoomRatio = appliedHardwareZoomRatio,
+                        captureStartMs = tStart
                     )
                 }
             } catch (e: Exception) {
@@ -1977,7 +1978,8 @@ class CameraViewModel @JvmOverloads constructor(
         captureFocalLength: Int,
         captureLensNativeFocalMm: Float?,
         hardwareZoomApplied: Boolean = false,
-        appliedHardwareZoomRatio: Float = 1.0f
+        appliedHardwareZoomRatio: Float = 1.0f,
+        captureStartMs: Long = System.currentTimeMillis()
     ) {
         val currentAspectRatioMultiplier = _aspectRatio.value.heightToWidth
         var originalExposureTime = 0.0
@@ -2224,6 +2226,14 @@ class CameraViewModel @JvmOverloads constructor(
                 finalBitmap = nightResult
             }
 
+            // v8.7.4 Single-pass shared FFNet-40S analysis: reused by both Cool-Cast Neutralizer
+            // and SemanticSceneMasterEngine so 2048x1024 segmentation never runs twice per photo.
+            val sharedZoneAnalysis = if ((System.currentTimeMillis() - captureStartMs) < 1_800L) {
+                runCatching {
+                    eu.indukto.zoombox.ai.SkySceneSegmenter.analyzeAndExtractZoneMask(context, finalBitmap)
+                }.getOrNull()
+            } else null
+
             // v6.2.9 Anti-Samsung Cool-Blue ISP Neutralizer: removes fake cool-blue glow
             // on indoor concrete/batako walls, white tiles, and shadow edges while protecting
             // real vibrant outdoor blue skies.
@@ -2232,7 +2242,8 @@ class CameraViewModel @JvmOverloads constructor(
                     source = finalBitmap,
                     lookId = lookId,
                     userTemperature = _temperature.value,
-                    context = context
+                    context = context,
+                    precomputedScene = sharedZoneAnalysis?.segmentation
                 )
             } catch (e: OutOfMemoryError) {
                 Log.w("CameraViewModel", "Cool-cast neutralizer skipped due to low memory", e)
@@ -2294,14 +2305,19 @@ class CameraViewModel @JvmOverloads constructor(
                 } catch (_: Throwable) { null }
             } else null
 
-            // v8.7.0 Natural DSLR/iPhone Multi-Model Scene Master:
-            // U2-Net Subject Pop-Out + DepthAnythingV2 Natural Depth Bokeh + FFNet-40S Smart Zone Grading
+            // v8.7.4 Natural DSLR/iPhone Multi-Model Scene Master:
+            // Reuses shared FFNet-40S ZoneMask and skips heavy CPU U2-Net/DepthAnythingV2 when
+            // another capture is queued or thermal/time budget (> 1.4s) is reached so shot #3 never stalls.
+            val allowHeavySceneModels = capturesInFlight.get() <= 1 &&
+                (System.currentTimeMillis() - captureStartMs) < 1_400L
             val sceneMasterResult = try {
                 eu.indukto.zoombox.color.SemanticSceneMasterEngine.enhanceNaturalScene(
                     context = context,
                     bitmap = finalBitmap,
                     skinMask = sharedSkinMask?.skinWeights,
-                    skinMaskSize = sharedSkinMask?.width ?: 256
+                    skinMaskSize = sharedSkinMask?.width ?: 256,
+                    precomputedZoneMask = sharedZoneAnalysis?.zoneMask,
+                    allowHeavyDepthAndSaliency = allowHeavySceneModels
                 )
             } catch (e: OutOfMemoryError) {
                 Log.w("CameraViewModel", "SemanticSceneMaster skipped due to low memory", e)

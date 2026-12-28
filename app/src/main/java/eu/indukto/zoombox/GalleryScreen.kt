@@ -37,7 +37,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -175,8 +175,12 @@ fun shareGalleryFiles(context: Context, files: List<File>) {
     }
 }
 
-/** Decodes just the bounds (+ EXIF orientation swap) for aspect-fit sizing. */
+private val galleryAspectCache = java.util.concurrent.ConcurrentHashMap<String, Float>()
+
+/** Decodes just the bounds (+ EXIF orientation swap) for aspect-fit sizing, cached by path+mtime. */
 private fun decodeGalleryAspect(photo: File): Float? {
+    val cacheKey = "${photo.absolutePath}:${photo.lastModified()}"
+    galleryAspectCache[cacheKey]?.let { return it }
     return try {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(photo.absolutePath, options)
@@ -195,7 +199,10 @@ private fun decodeGalleryAspect(photo: File): Float? {
         ) {
             w = h.also { h = w }
         }
-        w.toFloat() / h.toFloat()
+        val aspect = w.toFloat() / h.toFloat()
+        if (galleryAspectCache.size > 400) galleryAspectCache.clear()
+        galleryAspectCache[cacheKey] = aspect
+        aspect
     } catch (_: Exception) { null }
 }
 
@@ -590,8 +597,18 @@ private fun GalleryZoomablePhoto(
                 proposed.y.coerceIn(-maxY, maxY)
             )
         }
+        val galleryCtx = LocalContext.current
+        val galleryPhotoReq = remember(photo.absolutePath, photo.lastModified()) {
+            coil.request.ImageRequest.Builder(galleryCtx)
+                .data(photo)
+                .size(1920)
+                .precision(coil.size.Precision.INEXACT)
+                .bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
+                .memoryCacheKey("gallery_full_${photo.absolutePath}_${photo.lastModified()}")
+                .build()
+        }
         Image(
-            painter = rememberAsyncImagePainter(model = photo),
+            painter = rememberAsyncImagePainter(model = galleryPhotoReq),
             contentDescription = stringResource(R.string.enlarged_capture_desc),
             contentScale = ContentScale.Fit,
             modifier = Modifier
@@ -675,8 +692,7 @@ private fun GalleryFilmstrip(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            items(items = photos, key = { it.absolutePath }) { item ->
-                val idx = photos.indexOf(item)
+            itemsIndexed(items = photos, key = { _, file -> file.absolutePath }) { idx, item ->
                 val isCurrent = idx == currentPage
                 val isChecked = item.absolutePath in selection
                 Box(

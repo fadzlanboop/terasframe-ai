@@ -203,7 +203,8 @@ object SamsungCoolCastNeutralizer {
         source: Bitmap,
         lookId: String,
         userTemperature: Float,
-        context: Context? = null
+        context: Context? = null,
+        precomputedScene: SkySceneSegmenter.SceneSegmentation? = null
     ): Bitmap {
         if (lookId != "normal" || userTemperature < -0.05f) return source
         val w = source.width
@@ -212,10 +213,10 @@ object SamsungCoolCastNeutralizer {
 
         val profile = analyzeScene(source)
         if (!profile.isIndoorMixedLight) return source
-        if (context != null) {
-            val neuralScene = runCatching { SkySceneSegmenter.analyzeScene(context, source) }.getOrNull()
-            if (neuralScene != null && neuralScene.isOutdoorScene) return source
-        }
+        val neuralScene = precomputedScene ?: if (context != null) {
+            runCatching { SkySceneSegmenter.analyzeScene(context, source) }.getOrNull()
+        } else null
+        if (neuralScene != null && neuralScene.isOutdoorScene) return source
 
         val out = if (source.isMutable && source.config == Bitmap.Config.ARGB_8888) {
             source

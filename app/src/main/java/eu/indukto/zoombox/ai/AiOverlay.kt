@@ -1229,8 +1229,10 @@ fun AiViewfinderOverlay(
         alignDist = hypot(userAlignX, userAlignY)
         // Inner sweet-spot hitbox (inset 25% from every outer edge = inner 50% core):
         // Never locks prematurely at the outer border, yet comfortably forgiving against micro-shake!
-        val primaryHalfW = subBox.width.coerceIn(0.14f, 0.42f) * 0.25f
-        val primaryHalfH = subBox.height.coerceIn(0.16f, 0.46f) * 0.25f
+        val uprightSubW = if (isLandscape) subBox.height else subBox.width
+        val uprightSubH = if (isLandscape) subBox.width else subBox.height
+        val primaryHalfW = uprightSubW.coerceIn(0.14f, 0.42f) * 0.25f
+        val primaryHalfH = uprightSubH.coerceIn(0.16f, 0.46f) * 0.25f
         primaryCrosshairInsideBox = abs(userAlignX) <= primaryHalfW && abs(userAlignY) <= primaryHalfH
 
         val (rawBoxDx, rawBoxDy) = fromUserUpright(boxUserX, boxUserY)
@@ -1271,8 +1273,10 @@ fun AiViewfinderOverlay(
                     secBoxScreenY = sy.coerceIn(0.12f, 0.84f)
                     // Measure Box #2 alignment directly against the VISIBLE '+' crosshair on screen!
                     secAlignDist = hypot(secUserX - desiredUserX, secUserY - desiredUserY)
-                    val secHalfW = ((secRawBox.width).coerceIn(0.12f, 0.30f) * 0.44f)
-                    val secHalfH = ((secRawBox.height).coerceIn(0.13f, 0.32f) * 0.44f)
+                    val secUprightW = if (isLandscape) secRawBox.height else secRawBox.width
+                    val secUprightH = if (isLandscape) secRawBox.width else secRawBox.height
+                    val secHalfW = (secUprightW.coerceIn(0.12f, 0.30f) * 0.44f)
+                    val secHalfH = (secUprightH.coerceIn(0.13f, 0.32f) * 0.44f)
                     secCrosshairInsideBox = abs(secUserX - desiredUserX) <= secHalfW && abs(secUserY - desiredUserY) <= secHalfH
                     hasSecondaryOnScreen = true
                 } else if (sx !in 0.05f..0.95f || sy !in 0.08f..0.88f) {

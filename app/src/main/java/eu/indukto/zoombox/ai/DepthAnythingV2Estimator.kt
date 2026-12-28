@@ -36,6 +36,9 @@ object DepthAnythingV2Estimator {
     private var interpreter: Interpreter? = null
     @Volatile
     private var disabled = false
+    private var cachedPx: IntArray? = null
+    private var cachedInBuf: ByteBuffer? = null
+    private var cachedOutBuf: ByteBuffer? = null
 
     fun isModelBundled(context: Context): Boolean = runCatching {
         context.assets.openFd(MODEL_ASSET).close()
@@ -78,9 +81,13 @@ object DepthAnythingV2Estimator {
         val scaled = runCatching { Bitmap.createScaledBitmap(bitmap, INPUT_W, INPUT_H, true) }.getOrNull()
             ?: return null
         return try {
-            val px = IntArray(INPUT_W * INPUT_H)
+            val px = cachedPx ?: IntArray(INPUT_W * INPUT_H).also { cachedPx = it }
             scaled.getPixels(px, 0, INPUT_W, 0, 0, INPUT_W, INPUT_H)
-            val inBuf = ByteBuffer.allocateDirect(3 * INPUT_H * INPUT_W * 4).order(ByteOrder.nativeOrder())
+            val inBuf = cachedInBuf ?: ByteBuffer.allocateDirect(3 * INPUT_H * INPUT_W * 4)
+                .order(ByteOrder.nativeOrder()).also { cachedInBuf = it }
+            val outBuf = cachedOutBuf ?: ByteBuffer.allocateDirect(INPUT_H * INPUT_W * 4)
+                .order(ByteOrder.nativeOrder()).also { cachedOutBuf = it }
+            inBuf.clear()
             // NCHW normalized RGB
             for (c in 0..2) {
                 for (i in px.indices) {
@@ -94,7 +101,7 @@ object DepthAnythingV2Estimator {
                 }
             }
             inBuf.rewind()
-            val outBuf = ByteBuffer.allocateDirect(INPUT_H * INPUT_W * 4).order(ByteOrder.nativeOrder())
+            outBuf.clear()
             interp.run(inBuf, outBuf)
             outBuf.rewind()
 
