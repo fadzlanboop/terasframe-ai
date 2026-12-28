@@ -12,9 +12,9 @@ android {
     applicationId = "com.terasframe.camera"
     minSdk = 29
     targetSdk = 36
-    val appVersionBase = "8.7.2"
+    val appVersionBase = "8.7.3"
     val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
-    versionCode = 80702 + ciRunNumber
+    versionCode = 80703 + ciRunNumber
     versionName = if (ciRunNumber > 0) "$appVersionBase-b$ciRunNumber" else appVersionBase
     ndk {
       // Drop x86/x86_64 PC-emulator binaries while keeping both 64-bit & 32-bit real Android phones

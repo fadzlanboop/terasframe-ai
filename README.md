@@ -4,11 +4,11 @@
 
 <div align="center">
 
-# TerasFrame AI Camera (v8.7.2)
+# TerasFrame AI Camera (v8.7.3)
 
 **Kamera AI Android 100% Offline-First dengan Full-Potential Multi-Model AI (U²-Net, DepthAnythingV2, FFNet-40S, Eye-AF + Anti-Blink, Postur & Poster Framing), Transisi Zoom Optik Halus Ala iPhone, dan Paket Restorasi Foto Flagship Lokal.**
 
-![Version 8.7.2](https://img.shields.io/badge/Version-v8.7.2-FFD60A?style=flat-square&logoColor=black)
+![Version 8.7.3](https://img.shields.io/badge/Version-v8.7.3-FFD60A?style=flat-square&logoColor=black)
 ![Android API 29+](https://img.shields.io/badge/Android-API%2029%2B-3DDC84?style=flat-square&logo=android&logoColor=white)
 ![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?style=flat-square&logo=kotlin&logoColor=white)
 ![CameraX + Camera2](https://img.shields.io/badge/Camera-CameraX%20%2B%20Camera2-4285F4?style=flat-square)
@@ -20,7 +20,7 @@
 
 ---
 
-## Fitur Utama (v8.7.2)
+## Fitur Utama (v8.7.3)
 
 ### 1. AI Frame Hunter, Postur/Pose, Poster/Mural & Eye-AF + Anti-Blink
 - **Auto-Prediksi Pemandangan & Karya Visual (Tanpa Sentuh)**: Saat kamera stabil, model visi lokal (`YOLO11m`, `DepthAnythingV2`, `EfficientNet-Lite2`, `DINOv2`, `M-LSD`, `NIMA Aesthetic/Technical`) otomatis mengenali tugu/candi/arsitektur, danau/laut/gunung/senja, bunga/daun, jembatan, potret perjalanan, hingga **poster, mural, papan nama & karya visual** (otomatis membidik lurus simetris agar teks/bingkai tidak terpotong).
