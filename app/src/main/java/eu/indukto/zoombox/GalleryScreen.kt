@@ -253,6 +253,8 @@ fun GalleryViewer(
 
     val selection by viewModel.gallerySelection.collectAsState()
     val canUndo by viewModel.canUndoDelete.collectAsState()
+    val activeRenders by viewModel.activePhotoRenders.collectAsState()
+    val photoRevisions by viewModel.photoRevisions.collectAsState()
 
     var chromeVisible by remember { mutableStateOf(true) }
     var viewerZoom by remember { mutableStateOf(1f) }
@@ -382,8 +384,12 @@ fun GalleryViewer(
                 beyondViewportPageCount = 1
             ) { page ->
                 val photo = photos.getOrNull(page) ?: return@HorizontalPager
+                val photoRev = photoRevisions[photo.name] ?: 0
+                val renderProg = activeRenders[photo.name]
                 GalleryZoomablePhoto(
                     photo = photo,
+                    revision = photoRev,
+                    renderProgress = renderProg,
                     onZoomChange = { viewerZoom = it },
                     onTap = toggleChrome,
                     modifier = Modifier.fillMaxSize()
@@ -401,6 +407,8 @@ fun GalleryViewer(
                     photos = photos,
                     currentPage = pagerState.currentPage,
                     selection = selection,
+                    activeRenders = activeRenders,
+                    photoRevisions = photoRevisions,
                     onThumbClick = { idx ->
                         scope.launch { pagerState.animateScrollToPage(idx) }
                     },
@@ -552,6 +560,8 @@ private fun GalleryHeader(
 @Composable
 private fun GalleryZoomablePhoto(
     photo: File,
+    revision: Int = 0,
+    renderProgress: PhotoRenderQueueManager.RenderProgress? = null,
     onZoomChange: (Float) -> Unit,
     onTap: () -> Unit,
     modifier: Modifier = Modifier
@@ -559,11 +569,13 @@ private fun GalleryZoomablePhoto(
     var scale by remember(photo) { mutableStateOf(1f) }
     var offset by remember(photo) { mutableStateOf(Offset.Zero) }
     var aspect by remember(photo) { mutableStateOf(1f / 1.35f) }
-    LaunchedEffect(photo) {
+    LaunchedEffect(photo, revision) {
         aspect = withContext(Dispatchers.IO) { decodeGalleryAspect(photo) } ?: (1f / 1.35f)
-        scale = 1f
-        offset = Offset.Zero
-        onZoomChange(1f)
+        if (revision == 0) {
+            scale = 1f
+            offset = Offset.Zero
+            onZoomChange(1f)
+        }
     }
 
     // Custom gesture loop (NOT Modifier.transformable): transformable
@@ -598,13 +610,14 @@ private fun GalleryZoomablePhoto(
             )
         }
         val galleryCtx = LocalContext.current
-        val galleryPhotoReq = remember(photo.absolutePath, photo.lastModified()) {
+        val galleryPhotoReq = remember(photo.absolutePath, photo.lastModified(), revision) {
             coil.request.ImageRequest.Builder(galleryCtx)
                 .data(photo)
                 .size(1920)
                 .precision(coil.size.Precision.INEXACT)
                 .bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
-                .memoryCacheKey("gallery_full_${photo.absolutePath}_${photo.lastModified()}")
+                .crossfade(if (revision > 0) 280 else 0)
+                .memoryCacheKey("gallery_full_${photo.absolutePath}_${photo.lastModified()}_r$revision")
                 .build()
         }
         Image(
@@ -663,6 +676,43 @@ private fun GalleryZoomablePhoto(
                     }
                 }
         )
+        if (renderProgress != null) {
+            val isId = AppLanguage.getCurrent(galleryCtx) == AppLanguage.INDONESIAN
+            val pct = (renderProgress.progress * 100f).toInt().coerceIn(5, 99)
+            val animProg by androidx.compose.animation.core.animateFloatAsState(
+                targetValue = renderProgress.progress.coerceIn(0.05f, 1f),
+                animationSpec = androidx.compose.animation.core.tween(durationMillis = 260),
+                label = "gallery_render_prog"
+            )
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 14.dp, start = 16.dp, end = 16.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color.Black.copy(alpha = 0.72f))
+                    .border(1.dp, Color(0xFFFFD60A).copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 14.dp, vertical = 9.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    text = "${if (isId) renderProgress.stageLabelId else renderProgress.stageLabelEn} • $pct%",
+                    color = Color(0xFFFFD60A),
+                    fontSize = 11.5.sp,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.Medium,
+                    maxLines = 1
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                androidx.compose.material3.LinearProgressIndicator(
+                    progress = { animProg },
+                    modifier = Modifier
+                        .width(196.dp)
+                        .height(3.5.dp)
+                        .clip(RoundedCornerShape(2.dp)),
+                    color = Color(0xFFFFD60A),
+                    trackColor = Color.White.copy(alpha = 0.20f)
+                )
+            }
+        }
     }
 }
 
@@ -672,6 +722,8 @@ private fun GalleryFilmstrip(
     photos: List<File>,
     currentPage: Int,
     selection: Set<String>,
+    activeRenders: Map<String, PhotoRenderQueueManager.RenderProgress> = emptyMap(),
+    photoRevisions: Map<String, Int> = emptyMap(),
     onThumbClick: (Int) -> Unit,
     onThumbToggleSelect: (Int) -> Unit
 ) {
@@ -695,6 +747,8 @@ private fun GalleryFilmstrip(
             itemsIndexed(items = photos, key = { _, file -> file.absolutePath }) { idx, item ->
                 val isCurrent = idx == currentPage
                 val isChecked = item.absolutePath in selection
+                val isRenderingThumb = activeRenders.containsKey(item.name)
+                val thumbRev = photoRevisions[item.name] ?: 0
                 Box(
                     modifier = Modifier
                         .size(62.dp)
@@ -712,17 +766,31 @@ private fun GalleryFilmstrip(
                             onLongClick = { onThumbToggleSelect(idx) }
                         )
                 ) {
+                    val thumbReq = remember(item.absolutePath, item.lastModified(), thumbRev) {
+                        ImageRequest.Builder(context)
+                            .data(item)
+                            .size(160)
+                            .precision(coil.size.Precision.INEXACT)
+                            .bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
+                            .memoryCacheKey("strip_${item.absolutePath}_${item.lastModified()}_r$thumbRev")
+                            .build()
+                    }
                     Image(
-                        painter = rememberAsyncImagePainter(
-                            model = ImageRequest.Builder(context)
-                                .data(item)
-                                .size(192)
-                                .build()
-                        ),
+                        painter = rememberAsyncImagePainter(model = thumbReq),
                         contentDescription = "${context.getString(R.string.filmstrip_photo_desc)} ${idx + 1} / ${photos.size}",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
+                    if (isRenderingThumb) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(4.dp)
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFFFFD60A))
+                        )
+                    }
                     if (isChecked) {
                         Icon(
                             imageVector = Icons.Rounded.CheckCircle,

@@ -307,6 +307,11 @@ class CameraViewModel @JvmOverloads constructor(
     private val _selectedPhoto = MutableStateFlow<File?>(null)
     val selectedPhoto: StateFlow<File?> = _selectedPhoto.asStateFlow()
 
+    val activePhotoRenders: StateFlow<Map<String, PhotoRenderQueueManager.RenderProgress>> =
+        PhotoRenderQueueManager.activeRenders
+    val photoRevisions: StateFlow<Map<String, Int>> =
+        PhotoRenderQueueManager.photoRevisions
+
     private val _showTemperatureSlider = MutableStateFlow(false)
     val showTemperatureSlider: StateFlow<Boolean> = _showTemperatureSlider.asStateFlow()
 
@@ -514,6 +519,12 @@ class CameraViewModel @JvmOverloads constructor(
     private var pendingGalleryRefresh: Job? = null
 
     init {
+        PhotoRenderQueueManager.resumePendingIfAny(getApplication())
+        viewModelScope.launch {
+            PhotoRenderQueueManager.onPhotoUpgraded.collect {
+                loadPhotos(getApplication())
+            }
+        }
         viewModelScope.launch {
             try {
                 prefsRepo.applyV342DefaultsIfNeeded()
@@ -720,6 +731,7 @@ class CameraViewModel @JvmOverloads constructor(
         lensCatalogResult = result
         _lensCatalogReady.value = true
         _hardwareProfile.value = DeviceHardwareProfiler.detect(getApplication(), result)
+        PhotoRenderQueueManager.updateHardwareProfile(_hardwareProfile.value)
         Log.i("LensSwitch", "Catalog loaded | UW=${result.ultraWide?.equivFocalMm}mm(${result.ultraWide?.physicalCameraId}) " +
             "PRI=${result.primary?.equivFocalMm}mm(${result.primary?.physicalCameraId}) " +
             "TELE=${result.tele?.equivFocalMm}mm(${result.tele?.physicalCameraId})")
@@ -1655,6 +1667,7 @@ class CameraViewModel @JvmOverloads constructor(
      * the same index (or last, or closes the viewer when empty).
      */
     fun deleteGalleryFiles(context: Context, files: List<File>) {
+        files.forEach { PhotoRenderQueueManager.cancelForFileName(context, it.name) }
         if (files.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -2185,6 +2198,98 @@ class CameraViewModel @JvmOverloads constructor(
         }
 
         val lookId = _activeLookId.value
+        val residualDigitalZoom = if (hardwareZoomApplied && captureLensNativeFocalMm != null && appliedHardwareZoomRatio > 1.0f) {
+            (captureFocalLength.toFloat() / (captureLensNativeFocalMm * appliedHardwareZoomRatio)).coerceIn(1.0f, 6.0f)
+        } else if (hardwareZoomApplied) {
+            1.0f
+        } else {
+            (1f / boxWidthFraction.coerceIn(0.15f, 1.0f)).coerceIn(1.0f, 6.0f)
+        }
+
+        // v8.7.6 2-Stage Progressive Background Rendering (Pixel / iPhone / texture-streaming style):
+        // When not in Double Exposure mode, save the upright cropped Stage-1 photo IMMEDIATELY (< 250ms)
+        // so it appears in the gallery & viewfinder thumbnail right away, then hand the heavy Stage-2
+        // AI + LUT + Frame enhancement to PhotoRenderQueueManager (+ auto-stopping PhotoRenderService).
+        if (!_doubleExposureActive.value) {
+            val focalDir = rawFile.parentFile
+            val focalName = rawFile.nameWithoutExtension
+            val focalExt = rawFile.extension.ifBlank { "jpg" }
+            val newName = "${focalName}_${captureFocalLength}mm.$focalExt"
+            val renamedFile = File(focalDir, newName)
+
+            // 1. Save high-quality ungraded source for Stage-2 background worker
+            val srcQueueFile = File(PhotoRenderQueueManager.renderQueueSourceDir(context), "$newName.src.jpg")
+            FileOutputStream(srcQueueFile).use { out ->
+                finalBitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
+            }
+
+            // 2. Save fast Stage-1 instant preview directly to gallery target
+            FileOutputStream(renamedFile).use { out ->
+                finalBitmap.compress(Bitmap.CompressFormat.JPEG, 88, out)
+            }
+            if (rawFile.absolutePath != renamedFile.absolutePath) {
+                runCatching { rawFile.delete() }
+            }
+            finalBitmap.recycle()
+
+            runCatching {
+                val exifOut = ExifInterface(renamedFile.absolutePath)
+                for ((tag, value) in preservedExifTags) {
+                    exifOut.setAttribute(tag, value)
+                }
+                if (ExifInterface.TAG_MAKE !in preservedExifTags && android.os.Build.MANUFACTURER.isNotBlank()) {
+                    exifOut.setAttribute(ExifInterface.TAG_MAKE, android.os.Build.MANUFACTURER)
+                }
+                if (ExifInterface.TAG_MODEL !in preservedExifTags && android.os.Build.MODEL.isNotBlank()) {
+                    exifOut.setAttribute(ExifInterface.TAG_MODEL, android.os.Build.MODEL)
+                }
+                if (originalExposureTime > 0.0) {
+                    exifOut.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, originalExposureTime.toString())
+                }
+                if (originalIso > 0) {
+                    exifOut.setAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS, originalIso.toString())
+                }
+                if (ExifInterface.TAG_FOCAL_LENGTH !in preservedExifTags) {
+                    exifOut.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, "${captureFocalLength}/1")
+                }
+                exifOut.setAttribute(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, captureFocalLength.toString())
+                exifOut.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+                exifOut.saveAttributes()
+            }
+
+            // Publish Stage-1 immediately to MediaStore & in-app gallery
+            photoStore.saveJpeg(renamedFile)
+            loadPhotos(context)
+
+            // Enqueue Stage-2 progressive AI enhancement in background (+ auto-stopping shortService)
+            val dualCropBox = activeAiDualCropBox
+            PhotoRenderQueueManager.enqueue(
+                context = context,
+                job = PhotoRenderQueueManager.PendingRenderJob(
+                    fileName = newName,
+                    srcPath = srcQueueFile.absolutePath,
+                    targetPath = renamedFile.absolutePath,
+                    lookId = lookId,
+                    temperature = _temperature.value,
+                    tint = _tint.value,
+                    exposure = _exposure.value,
+                    aiHdrEnabled = _aiHdrEnabled.value,
+                    residualDigitalZoom = residualDigitalZoom,
+                    captureFocalLength = captureFocalLength,
+                    originalExposureTime = originalExposureTime,
+                    originalIso = originalIso,
+                    showGalleryFrame = _showGalleryFrame.value,
+                    polaroidFrameStyleName = _polaroidFrameStyle.value.name,
+                    preservedExifTags = preservedExifTags,
+                    dualCropLeft = dualCropBox?.left,
+                    dualCropTop = dualCropBox?.top,
+                    dualCropRight = dualCropBox?.right,
+                    dualCropBottom = dualCropBox?.bottom
+                )
+            )
+            return
+        }
+
         // One shared snapshot drives both the live preview and the
         // post-capture filter, so the saved JPEG can never drift from
         // what the viewfinder showed. The registry prefers a JSON
@@ -2550,6 +2655,7 @@ class CameraViewModel @JvmOverloads constructor(
 }
 
     fun deletePhoto(context: Context, file: File) {
+        PhotoRenderQueueManager.cancelForFileName(context, file.name)
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val wasSelected = _selectedPhoto.value == file

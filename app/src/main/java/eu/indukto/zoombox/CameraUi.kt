@@ -2541,6 +2541,7 @@ fun CameraActiveScreen(
         enabled = isFrontCamera && flashMode == 0 && !screenFlashActive
     )
     val capturedPhotos by viewModel.capturedPhotos.collectAsState()
+    val photoRevisions by viewModel.photoRevisions.collectAsState()
     val selectedPhoto by viewModel.selectedPhoto.collectAsState()
     val showGridLines by viewModel.showGridLines.collectAsState()
     val aspectRatio by viewModel.aspectRatio.collectAsState()
@@ -5441,12 +5442,14 @@ fun CameraActiveScreen(
                 ) {
                     if (capturedPhotos.isNotEmpty()) {
                         val latestPhoto = capturedPhotos.first()
-                        val latestThumbReq = remember(latestPhoto.absolutePath, latestPhoto.lastModified()) {
+                        val latestRev = photoRevisions[latestPhoto.name] ?: 0
+                        val latestThumbReq = remember(latestPhoto.absolutePath, latestPhoto.lastModified(), latestRev) {
                             coil.request.ImageRequest.Builder(context)
                                 .data(latestPhoto)
                                 .size(180)
                                 .precision(coil.size.Precision.INEXACT)
                                 .bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
+                                .memoryCacheKey("cam_thumb_${latestPhoto.absolutePath}_${latestPhoto.lastModified()}_r$latestRev")
                                 .crossfade(false)
                                 .build()
                         }

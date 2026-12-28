@@ -72,6 +72,52 @@ class PhotoStore(private val context: Context) {
             .sortedByDescending { it.lastModified() }
     }
 
+    /**
+     * Overwrites the existing MediaStore row matching [file.name] in-place when upgrading a
+     * Stage-1 fast preview to its Stage-2 AI-rendered final JPEG (zero duplicate gallery items),
+     * falling back to [saveJpeg] if no row exists yet.
+     */
+    fun updateOrSaveJpeg(file: File) {
+        try {
+            val resolver = context.contentResolver
+            val contentUri = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val folderBase = Environment.DIRECTORY_PICTURES.lowercase()
+            val selection = "${MediaStore.Images.Media.DISPLAY_NAME} = ? AND (" +
+                "LOWER(${MediaStore.Images.Media.RELATIVE_PATH}) = ? OR " +
+                "LOWER(${MediaStore.Images.Media.RELATIVE_PATH}) = ?)"
+            val args = arrayOf(file.name, "$folderBase/zoomboxcamera", "$folderBase/zoomboxcamera/")
+            var existingUri: Uri? = null
+            resolver.query(
+                contentUri,
+                arrayOf(MediaStore.Images.Media._ID),
+                selection,
+                args,
+                "${MediaStore.Images.Media.DATE_ADDED} DESC"
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID))
+                    existingUri = android.content.ContentUris.withAppendedId(contentUri, id)
+                }
+            }
+            val uri = existingUri
+            if (uri != null) {
+                val out = resolver.openOutputStream(uri, "wt")
+                if (out != null) {
+                    out.use { o -> file.inputStream().use { inp -> inp.copyTo(o) } }
+                    val vals = ContentValues().apply {
+                        put(MediaStore.Images.Media.DATE_MODIFIED, System.currentTimeMillis() / 1000L)
+                        put(MediaStore.Images.Media.IS_PENDING, 0)
+                    }
+                    runCatching { resolver.update(uri, vals, null, null) }
+                    return
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "In-place MediaStore update failed; falling back to saveJpeg", e)
+        }
+        saveJpeg(file)
+    }
+
     /** Inserts [file] into the public gallery as a JPEG under Pictures/ZoomBoxCamera. */
     fun saveJpeg(file: File) {
         var uri: Uri? = null
